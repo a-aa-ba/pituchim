@@ -99,12 +99,10 @@ STEP_PARAM_MAP = {
     "ENTRY_ABANDONED_CART_CHOICE": ["entry_cart_choice", "ApiRealAnswer"],
     "WELCOME": ["welcome_choice", "ApiRealAnswer"],
     "LOGIN_PHONE": ["login_phone", "ApiRealAnswer"],
-    "LOGIN_PHONE_NOT_FOUND": ["login_not_found_choice", "ApiRealAnswer"],
     "LOGIN_PASS": ["login_pass", "ApiRealAnswer"],
     "LOGIN_WRONG_PASS": ["wrong_pass_choice", "ApiRealAnswer"],
     "FORGOT_OTP_INPUT": ["forgot_otp_input", "ApiRealAnswer"],
     "FORGOT_NEW_PASS": ["forgot_new_pass", "ApiRealAnswer"],
-    "REG_PHONE_CHOICE": ["reg_phone_choice", "ApiRealAnswer"],
     "REG_PHONE": ["reg_phone", "ApiRealAnswer"],
     "REG_NAME": ["reg_name", "my_rec", "ApiRealAnswer"],
     "REG_NAME_CONFIRM": ["reg_name_confirm_choice", "ApiRealAnswer"],
@@ -710,20 +708,68 @@ def find_any_user_by_phone(phone_val: str) -> Optional[dict]:
         return _build_website_user_obj(web_prof, ivr_u)
     return ivr_u
 
+def _live_fetch_website_profile(norm_p: str) -> Optional[dict]:
+    if not norm_p:
+        return None
+    cached = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
+    if cached:
+        return cached
+    rows = sb_get("profiles", {"or": f"(phone.ilike.*{norm_p[-9:]}*,phone2.ilike.*{norm_p[-9:]}*)", "limit": "10"})
+    for p in rows:
+        if p.get("blocked") is True:
+            continue
+        if normalize_phone(p.get("phone")) == norm_p or normalize_phone(p.get("phone2")) == norm_p:
+            CACHE["website_profiles_by_phone"][norm_p] = p
+            return p
+    return None
+
+def _live_fetch_ivr_user(norm_p: str) -> Optional[dict]:
+    if not norm_p:
+        return None
+    cached = CACHE.get("users", {}).get(norm_p)
+    if cached:
+        return cached
+    rows = sb_get("ivr_users", {"phone": f"eq.{norm_p}", "is_active": "eq.true", "limit": "1"})
+    if rows:
+        u = rows[0]
+        u["source"] = "ivr"
+        CACHE["users"][norm_p] = u
+        return u
+    return None
+
 def resolve_caller_session(session: dict, phone: str):
-    """סעיף 2: אם המספר המחייג מזוהה כבעל חשבון באתר -> עובר מיד בתור מחובר"""
+    """
+    בעת כניסה לשיחה:
+    1. בודק אם המספר רשום באתר (profiles) -> נכנס מיד בתור מחובר על החשבון הזה.
+    2. אם לא רשום באתר, בודק אם יש חשבון טלפוני (ivr_users) -> יבקש ממנו סיסמא בלבד.
+    3. אם לא רשום בכלל -> account_type='none' (יעבור לרישום מיד על המספר הזה).
+    """
     if session.get("user") and session.get("orders_authenticated"):
         return
+
     norm_p = normalize_phone(phone)
-    if not norm_p:
+    if not norm_p or len(norm_p) < 9:
+        session["account_type"] = "none"
         return
-    web_prof = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
+
+    web_prof = _live_fetch_website_profile(norm_p)
+    ivr_u = _live_fetch_ivr_user(norm_p)
+
     if web_prof:
-        ivr_u = CACHE.get("users", {}).get(norm_p)
         session["user"] = _build_website_user_obj(web_prof, ivr_u)
         session["orders_authenticated"] = True
         session["is_website_user"] = True
-        log_step(session.get("call_id", ""), phone, "AUTO_LOGIN", phone, f"זוהה כבעל חשבון באתר ({session['user']['first_name']}) -> מחובר אוטומטית")
+        session["account_type"] = "website"
+        session["pending_login_user"] = None
+        log_step(session.get("call_id", ""), phone, "AUTO_LOGIN", norm_p, f"זוהה כבעל חשבון באתר ({session['user']['first_name']}) -> נכנס אוטומטית")
+        return
+
+    if ivr_u:
+        session["pending_login_user"] = ivr_u
+        session["account_type"] = "ivr"
+        return
+
+    session["account_type"] = "none"
 
 def load_data_from_db():
     if not SUPABASE_URL or not SUPABASE_KEY:
@@ -882,7 +928,7 @@ def _find_matching_website_profile(phone: str) -> Optional[dict]:
     norm_p = normalize_phone(phone)
     if not norm_p:
         return None
-    return CACHE.get("website_profiles_by_phone", {}).get(norm_p)
+    return _live_fetch_website_profile(norm_p)
 
 def save_new_user_to_db(user_data: dict):
     phone = normalize_phone(user_data.get("phone") or "")
@@ -1713,19 +1759,50 @@ def show_tx_history_detail(session: dict) -> Response:
     detail_msg = f"פירוט המוצרים בעסקה: {clean_tts(tx.get('items_detail', ''))}. סוף עסקה. לשמיעת פירוט העסקה הקישו 1, לעסקה הבאה הקישו 2, ליציאה הקישו 3"
     return yemot_read(detail_msg, "tx_item_choice", opts_menu(1, 1, 7, allow_star=True))
 
-def start_registration(session: dict, return_to: str = "MAIN_MENU", prefill_phone: str = "") -> Response:
+def start_registration_on_caller(session: dict, caller_phone: str, return_to: str = "MAIN_MENU") -> Response:
+    """מתחיל רישום מיידי על מספר הטלפון המחייג ללא בקשת הקשת מספר (ורק מודיע על כך)"""
     session["reg_data"] = {}
     session["reg_return_to"] = return_to
-    norm_prefill = normalize_phone(prefill_phone)
-    session["reg_prefilled"] = bool(norm_prefill)
+    norm_p = normalize_phone(caller_phone)
 
-    if norm_prefill:
-        session["reg_data"]["phone"] = norm_prefill
+    if norm_p and norm_p.isdigit() and len(norm_p) >= 9:
+        session["reg_data"]["phone"] = norm_p
         session["step"] = "REG_NAME"
-        return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
+        notice = "t-אינכם רשומים במערכת החשבון החדש יירשם על מספר הטלפון שממנו הינכם מחייגים"
+        log_step(session.get("call_id", ""), caller_phone, "REG_AUTO_PHONE", norm_p, "לא רשום -> רישום מיד על המספר המחייג")
+        return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True, prefix_chain=notice)
 
-    session["step"] = "REG_PHONE_CHOICE"
-    return yemot_read("לרישום עם מספר הטלפון ממנו הינכם מחייגים הקישו 1, להקשת מספר אחר הקישו 2", "reg_phone_choice", opts_menu(), "002")
+    # גיבוי רק במקרה של מספר חסוי / לא מזוהה
+    session["step"] = "REG_PHONE"
+    return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "reg_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003", prefix_chain=audio_file("091") if USE_AUDIO_FILES else "t-המספר ממנו אתם מחייגים אינו מזוהה")
+
+def authenticate_or_register_caller(session: dict, phone: str, target: str, background_tasks: BackgroundTasks) -> Response:
+    """
+    1. רשום באתר -> כבר מחובר אוטומטית (נכנס מיד).
+    2. רשום טלפונית -> מבקש סיסמא בלבד (011).
+    3. לא רשום כלל -> עובר לרישום מיד על המספר המחייג.
+    """
+    session["auth_target"] = target
+    resolve_caller_session(session, phone)
+
+    if session.get("orders_authenticated") and session.get("user"):
+        if target == "PERSONAL_UPDATE":
+            return show_update_field_step(session, "UPD_NAME_MENU")
+        if target == "TX_HISTORY":
+            return show_tx_history_list(session)
+        return check_abandoned_cart_or_proceed(session)
+
+    ivr_u = session.get("pending_login_user")
+    if ivr_u:
+        saved_pass = get_user_password(ivr_u)
+        if not saved_pass:
+            session["step"] = "FORGOT_NEW_PASS"
+            return yemot_read("טרם הוגדרה סיסמא לחשבונך. אנא בחרו סיסמא חדשה בת 6 עד 10 ספרות ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "forgot_new_pass", opts_digits_confirm(10, 1, 7, allow_star=True), "048")
+        session["step"] = "LOGIN_PASS"
+        return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 7, allow_star=True), "011")
+
+    reg_ret = "PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
+    return start_registration_on_caller(session, phone, return_to=reg_ret)
 
 def start_forgot_password(session: dict, background_tasks: BackgroundTasks) -> Response:
     user = session.get("pending_login_user") or session.get("user")
@@ -1791,11 +1868,11 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 "user": None,
                 "orders_authenticated": False,
                 "is_website_user": False,
+                "account_type": "none",
                 "entry_cart_handled": False,
                 "checkout_completed": False,
                 "incomplete_logged": False,
                 "pending_login_user": None,
-                "pending_unauth_phone": "",
                 "cart": [],
                 "selected_cat": None,
                 "selected_cat_key": None,
@@ -1810,7 +1887,6 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 "phone": phone,
                 "reg_data": {},
                 "reg_return_to": "MAIN_MENU",
-                "reg_prefilled": False,
                 "auth_target": "MAIN_MENU"
             }
             log_step(call_id, phone, "NEW_CALL", "", "פתיחת שיחה חדשה")
@@ -1824,7 +1900,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         step = session["step"]
 
         non_api_params = {k: v for k, v in params.items() if not k.startswith("Api")}
-        print(f"[REQ ext={api_ext or '/'} ep={'D' if from_tzintuk_endpoint else '/'}] שיחה:{str(call_id)[-6:]} | טל:{phone} | שלב={step} | פרמטרים={non_api_params}", flush=True)
+        print(f"[REQ ext={api_ext or '/'} ep={'D' if from_tzintuk_endpoint else '/'}] שיחה:{str(call_id)[-6:]} | טל:{phone} | סוג={session.get('account_type')} | שלב={step} | פרמטרים={non_api_params}", flush=True)
 
         # שחזור וחזרה אוטומטית משלוחה /C -> /D
         is_awaiting_c = step in ["REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]
@@ -1932,11 +2008,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return Response(content="go_to_folder=/1", media_type="text/plain; charset=utf-8")
 
             elif user_input == "2":
-                if session.get("orders_authenticated") and session.get("user"):
-                    return check_abandoned_cart_or_proceed(session)
-                session["auth_target"] = "MAIN_MENU"
-                session["step"] = "LOGIN_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
+                return authenticate_or_register_caller(session, phone, "MAIN_MENU", background_tasks)
 
             elif user_input == "3":
                 return show_personal_area_menu(session)
@@ -1945,7 +2017,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return Response(content="go_to_folder=/4", media_type="text/plain; charset=utf-8")
 
             elif user_input == "5":
-                user = session.get("user") or find_any_user_by_phone(phone)
+                user = session.get("user") or session.get("pending_login_user") or find_any_user_by_phone(phone)
                 if user:
                     session["user"] = user
                     if is_user_personal_tzintuk(user):
@@ -1953,6 +2025,11 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                         return yemot_read_record("לאחר הצליל אנא השאירו את ההודעה להנהלה בקול ברור.", "gabai_msg", "/5", "039", skip_menu=False)
                     session["step"] = "GABAI_TZINTUK_PROMPT"
                     return yemot_read("שימו לב, אינכם רשומים באזור האישי לקבלת צינתוק בעת קבלת תשובה. לרישום לקבלת צינתוק הקישו 1, להמשך השארת ההודעה להנהלה הקישו 2, לחזרה הקישו כוכבית", "gabai_tzintuk_choice", opts_menu(), "080")
+
+                if normalize_phone(phone):
+                    session["step"] = "GABAI_TZINTUK_PROMPT"
+                    return yemot_read("אינכם מזוהים כרשומים לקבלת צינתוק. לרישום לצינתוק הקישו 1, להשארת הודעה לגבאי הקישו 2", "gabai_tzintuk_choice", opts_menu(), "105")
+
                 session["step"] = "GABAI_AUTH_PHONE"
                 return yemot_read("להשארת הודעה לגבאי אנא הקישו את מספר הטלפון שלכם לצורך הזיהוי שלכם", "gabai_auth_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "079")
 
@@ -1960,7 +2037,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return show_welcome(session, prefix_chain=err_wrong_key)
 
         # ---------------------------------------------------------
-        # התחברות באמצעות טלפון + סיסמה
+        # גיבוי הזנת טלפון ידנית (רק למספר חסוי) + סיסמה לבעל חשבון טלפוני
         # ---------------------------------------------------------
         elif step == "LOGIN_PHONE":
             if is_back:
@@ -1975,31 +2052,13 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 session["pending_login_user"] = found_user
                 saved_pass = get_user_password(found_user)
                 if not saved_pass:
-                    if found_user.get("source") == "website":
-                        return start_forgot_password(session, background_tasks)
                     session["step"] = "FORGOT_NEW_PASS"
                     return yemot_read("טרם הוגדרה סיסמא לחשבונך. אנא בחרו סיסמא חדשה בת 6 עד 10 ספרות ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "forgot_new_pass", opts_digits_confirm(10, 1, 7, allow_star=True), "048")
-
                 session["step"] = "LOGIN_PASS"
                 return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 7, allow_star=True), "011")
-            else:
-                session["pending_unauth_phone"] = norm_inp
-                session["step"] = "LOGIN_PHONE_NOT_FOUND"
-                return yemot_read("מספר הטלפון אינו מופיע במערכת. להקשת מספר אחר הקישו 1, לרישום למערכת הקישו 2", "login_not_found_choice", opts_menu(), "001")
 
-        elif step == "LOGIN_PHONE_NOT_FOUND":
-            if is_back:
-                return show_welcome(session, return_to_root=from_tzintuk_endpoint)
-            if user_input == "1":
-                session["step"] = "LOGIN_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
-            elif user_input == "2":
-                target = session.get("auth_target", "MAIN_MENU")
-                reg_return = "PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
-                prefill_phone = session.get("pending_unauth_phone", "")
-                return start_registration(session, return_to=reg_return, prefill_phone=prefill_phone)
-            else:
-                return yemot_read("מספר הטלפון אינו מופיע במערכת. להקשת מספר אחר הקישו 1, לרישום למערכת הקישו 2", "login_not_found_choice", opts_menu(), "001", prefix_chain=err_wrong_key)
+            reg_ret = "PERSONAL_AREA_MENU" if session.get("auth_target") in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
+            return start_registration_on_caller(session, norm_inp, return_to=reg_ret)
 
         elif step == "LOGIN_PASS":
             if is_back or user_input == "0":
@@ -2007,8 +2066,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
 
             user = session.get("pending_login_user")
             if not user:
-                session["step"] = "LOGIN_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
+                return authenticate_or_register_caller(session, phone, session.get("auth_target", "MAIN_MENU"), background_tasks)
 
             if user_input == get_user_password(user):
                 session["user"] = user
@@ -2029,8 +2087,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
 
         elif step == "LOGIN_WRONG_PASS":
             if is_back:
-                session["step"] = "LOGIN_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
+                if session.get("auth_target") in ["PERSONAL_UPDATE", "TX_HISTORY"]:
+                    return show_personal_area_menu(session)
+                return show_welcome(session, return_to_root=from_tzintuk_endpoint)
             if user_input == "1":
                 session["step"] = "LOGIN_PASS"
                 return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 7, allow_star=True), "011")
@@ -2058,8 +2117,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
 
         elif step == "FORGOT_NEW_PASS":
             if is_back:
-                session["step"] = "LOGIN_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
+                if session.get("auth_target") in ["PERSONAL_UPDATE", "TX_HISTORY"]:
+                    return show_personal_area_menu(session)
+                return show_welcome(session, return_to_root=from_tzintuk_endpoint)
             if not user_input or not user_input.isdigit() or len(user_input) < 6 or len(user_input) > 10:
                 return yemot_read("סיסמא חייבת להיות בת 6 עד 10 ספרות, אנא הקישו שנית ולאחר מכן סולמית", "forgot_new_pass", opts_digits_confirm(10, 1, 7, allow_star=True), "088")
 
@@ -2082,35 +2142,13 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             return check_abandoned_cart_or_proceed(session)
 
         # ---------------------------------------------------------
-        # תהליך רישום טלפוני (ללא ת.ז - עם מספר טלפון)
+        # תהליך רישום טלפוני (אוטומטי על המספר המחייג)
         # ---------------------------------------------------------
-        elif step == "REG_PHONE_CHOICE":
+        elif step == "REG_PHONE":
             if is_back:
                 if session.get("reg_return_to") == "PERSONAL_AREA_MENU":
                     return show_personal_area_menu(session)
                 return show_welcome(session, return_to_root=from_tzintuk_endpoint)
-
-            if user_input == "1":
-                norm_p = normalize_phone(phone)
-                if norm_p and norm_p.isdigit() and len(norm_p) >= 9:
-                    if find_any_user_by_phone(norm_p):
-                        session["step"] = "REG_PHONE"
-                        return yemot_read("מספר טלפון זה כבר רשום במערכת, אנא הקישו מספר אחר", "reg_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "084")
-                    session["reg_data"]["phone"] = norm_p
-                    session["step"] = "REG_NAME"
-                    return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
-                session["step"] = "REG_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "reg_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003", prefix_chain=audio_file("091") if USE_AUDIO_FILES else "t-המספר ממנו אתם מחייגים אינו מזוהה")
-            elif user_input == "2":
-                session["step"] = "REG_PHONE"
-                return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "reg_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
-            else:
-                return yemot_read("לרישום עם מספר הטלפון ממנו הינכם מחייגים הקישו 1, להקשת מספר אחר הקישו 2", "reg_phone_choice", opts_menu(), "002", prefix_chain=err_wrong_key)
-
-        elif step == "REG_PHONE":
-            if is_back:
-                session["step"] = "REG_PHONE_CHOICE"
-                return yemot_read("לרישום עם מספר הטלפון ממנו הינכם מחייגים הקישו 1, להקשת מספר אחר הקישו 2", "reg_phone_choice", opts_menu(), "002")
 
             norm_inp = normalize_phone(user_input)
             if not norm_inp or not norm_inp.isdigit() or len(norm_inp) < 9 or len(norm_inp) > 10:
@@ -2139,8 +2177,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
 
         elif step == "REG_NAME_CONFIRM":
             if is_back:
-                session["step"] = "REG_PHONE_CHOICE"
-                return yemot_read("לרישום עם מספר הטלפון ממנו הינכם מחייגים הקישו 1, להקשת מספר אחר הקישו 2", "reg_phone_choice", opts_menu(), "002")
+                if session.get("reg_return_to") == "PERSONAL_AREA_MENU":
+                    return show_personal_area_menu(session)
+                return show_welcome(session, return_to_root=from_tzintuk_endpoint)
             if user_input == "1":
                 session["reg_data"]["first_name"] = session["reg_data"].get("temp_name", "")
                 return show_cities_menu(session, "REG_CITY", "reg_city")
@@ -2441,21 +2480,15 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if is_back or user_input == "9":
                 return show_welcome(session, return_to_root=from_tzintuk_endpoint)
             if user_input == "1":
-                if not session.get("orders_authenticated") or not session.get("user"):
-                    session["auth_target"] = "PERSONAL_UPDATE"
-                    session["step"] = "LOGIN_PHONE"
-                    return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
-                return show_update_field_step(session, "UPD_NAME_MENU")
+                return authenticate_or_register_caller(session, phone, "PERSONAL_UPDATE", background_tasks)
             elif user_input == "2":
-                if not session.get("orders_authenticated") or not session.get("user"):
-                    session["auth_target"] = "TX_HISTORY"
-                    session["step"] = "LOGIN_PHONE"
-                    return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "login_phone", opts_digits_confirm(10, 1, 7, allow_star=True), "003")
-                return show_tx_history_list(session)
+                return authenticate_or_register_caller(session, phone, "TX_HISTORY", background_tasks)
             elif user_input == "3":
                 return Response(content="go_to_folder=/1/3", media_type="text/plain; charset=utf-8")
             elif user_input == "4":
-                return start_registration(session, return_to="PERSONAL_AREA_MENU")
+                if session.get("user") or session.get("pending_login_user"):
+                    return show_personal_area_menu(session, prefix_chain="t-מספר טלפון זה כבר רשום במערכת")
+                return start_registration_on_caller(session, phone, return_to="PERSONAL_AREA_MENU")
             else:
                 return show_personal_area_menu(session, prefix_chain=err_wrong_key)
 
@@ -2652,7 +2685,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             return show_tx_history_item(session, prefix_chain=err_wrong_key)
 
         # ---------------------------------------------------------
-        # שלוחה 5: השארת הודעה לגבאי / הנהלה (זיהוי לפי טלפון)
+        # שלוחה 5: השארת הודעה לגבאי / הנהלה
         # ---------------------------------------------------------
         elif step == "GABAI_AUTH_PHONE":
             if is_back:
