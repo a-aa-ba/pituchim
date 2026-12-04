@@ -46,7 +46,7 @@ ALLOWED_PHONES_WHEN_CLOSED = [
 ]
 
 # 2. הגדרות שמע (True = השמעת הקלטות מערכת מתיקיית 'הודעות מערכת')
-USE_AUDIO_FILES = True
+USE_AUDIO_FILES = False
 AUDIO_FOLDER = "הודעות מערכת"
 
 # 3. השמעת כל הקטגוריות (אם קטגוריה ריקה – משמיע 096 שאין מוצרים)
