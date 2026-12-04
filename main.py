@@ -20,7 +20,7 @@ from fastapi.responses import Response, JSONResponse
 import imageio_ffmpeg
 import speech_recognition as sr
 
-app = FastAPI(title="Yemot Sales IVR System - Supabase Optimized")
+app = FastAPI(title="Yemot Sales IVR System - Supabase Full Voice")
 
 app.add_middleware(
     CORSMiddleware,
@@ -33,23 +33,23 @@ app.add_middleware(
 # 1. הגדרה לפתיחה/סגירה של שלוחות תפריט ראשי (True = פתוח, False = סגור)
 OPEN_BRANCHES = {
     "1": True,   # שלוחה 1: הודעות
-    "2": False,   # שלוחה 2: הזמנות
-    "3": False,   # שלוחה 3: אזור אישי
+    "2": True,   # שלוחה 2: הזמנות
+    "3": True,   # שלוחה 3: אזור אישי
     "4": True,   # שלוחה 4: רישום לצינתוקים כללי
     "5": True    # שלוחה 5: השארת הודעה לגבאי
 }
 
-# רשימת מספרי טלפון או ת.ז שמורשים להיכנס למערכת גם כשהשלוחה סגורה (VIP)
+# רשימת מספרי טלפון שמורשים להיכנס למערכת גם כשהשלוחה סגורה (VIP)
 ALLOWED_PHONES_WHEN_CLOSED = [
-    "0533160009",
-    "0527123207"
+    "0501234567",
+    "0529999999"
 ]
 
-# 2. שימוש בקבצי הקלטה מהתיקייה הראשית (True = השמעת הקלטות מערכת)
-USE_AUDIO_FILES = False
+# 2. הגדרות שמע (True = השמעת הקלטות מערכת מתיקיית 'הודעות מערכת')
+USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
-# 3. הסתרת קטגוריות ריקות שאין בהן מוצרים (False = להציג הכל)
+# 3. השמעת כל הקטגוריות (אם קטגוריה ריקה – משמיע 096 שאין מוצרים)
 HIDE_EMPTY_CATEGORIES = False
 # ===================================================================
 
@@ -88,6 +88,7 @@ CACHE = {
     "cities": [],
     "station_fee": 12.0,
     "active_sale": None,
+    "active_sale_id": None,
     "last_loaded": 0.0,
     "is_loading": False
 }
@@ -743,6 +744,12 @@ def _live_fetch_ivr_user(norm_p: str) -> Optional[dict]:
     return None
 
 def resolve_caller_session(session: dict, phone: str):
+    """
+    בדיקה מידית מהירה:
+    1. רשום באתר -> כניסה מיידית בתור מחובר.
+    2. רשום בטלפון -> יבקש סיסמה בלבד (011).
+    3. לא רשום כלל -> רישום מיד על המספר המחייג.
+    """
     if session.get("user") and session.get("orders_authenticated"):
         return
 
@@ -760,7 +767,7 @@ def resolve_caller_session(session: dict, phone: str):
         session["is_website_user"] = True
         session["account_type"] = "website"
         session["pending_login_user"] = None
-        log_step(session.get("call_id", ""), phone, "AUTO_LOGIN", norm_p, f"מזוהה מאתר ({session['user']['first_name']}) -> כניסה מיידית")
+        log_step(session.get("call_id", ""), phone, "AUTO_LOGIN", norm_p, f"מזוהה מאתר ({session['user']['first_name']}) -> נכנס אוטומטית")
         return
 
     if ivr_u:
@@ -777,7 +784,7 @@ def load_data_from_db():
         return
     CACHE["is_loading"] = True
     try:
-        # בדיקת גובה דמי ניהול מ-price_list
+        # בדיקת דמי ניהול מ-price_list
         try:
             p_rows = sb_get("price_list", {"limit": "50"})
             fee_val = None
@@ -1454,6 +1461,7 @@ def show_category_products_menu(session: dict, prefix_chain: str = "") -> Respon
         p for p in CACHE["products"]
         if str(p.get("category_key", "")).strip().lower() in [cat_key, cat_name]
     ]
+    # אם אין מוצרים בקטגוריה – משמיע 096 וחוזר לתפריט
     if not filtered:
         return show_categories(session, prefix_chain=audio_file("096") if USE_AUDIO_FILES else "t-לא נמצאו מוצרים בקטגוריה זו")
 
@@ -1593,7 +1601,7 @@ def finish_checkout(session: dict, background_tasks: BackgroundTasks) -> Respons
     total_sum = session.get("total_sum_with_fee") or (cart_sum + fee)
     total_str = format_price(total_sum)
 
-    # שמירת ההזמנה בסטטוס ראשוני
+    # שמירת הזמנה במצב ממתין לתשלום (status='ממתין לתשלום')
     log_transaction_to_db(session, is_successful=True)
     log_step(call_id, phone, "CHECKOUT_REDIRECT", "1", f"העברה לסליקת אשראי בנדרים פלוס על סך {total_str} ש\"ח")
 
@@ -1787,6 +1795,7 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
     session["auth_target"] = target
     resolve_caller_session(session, phone)
 
+    # 1. רשום באתר -> מחובר אוטומטית מיד!
     if session.get("orders_authenticated") and session.get("user"):
         if target == "PERSONAL_UPDATE":
             return show_update_field_step(session, "UPD_NAME_MENU")
@@ -1794,6 +1803,7 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
             return show_tx_history_list(session)
         return check_abandoned_cart_or_proceed(session)
 
+    # 2. רשום בטלפון -> סיסמה בלבד (011)
     ivr_u = session.get("pending_login_user")
     if ivr_u:
         saved_pass = get_user_password(ivr_u)
@@ -1803,6 +1813,7 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
         session["step"] = "LOGIN_PASS"
         return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
 
+    # 3. לא רשום -> רישום מיד על המספר המחייג
     reg_ret = "PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
     return start_registration_on_caller(session, phone, return_to=reg_ret)
 
@@ -1914,11 +1925,11 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 u = session.get("user") or {}
                 uid = get_user_phone(u) or phone
                 delete_abandoned_cart(user_id=uid, phone=phone)
-                # עדכון סופי של ההזמנה ב-orders
+                # עדכון סטטוס סופי של ההזמנה ב-orders ל'נקלטה במערכת'
                 log_transaction_to_db(session, is_successful=True)
                 return yemot_msg("תשלומכם נקלט בהצלחה במערכת, תודה ולהתראות!", extra_params="go_to_folder=hangup")
             else:
-                # שגיאה / סירוב באשראי -> לא מוציא מההזמנה, אלא מחזיר אותו מיד לתשלום
+                # שגיאה / סירוב באשראי -> לא מוציא מההזמנה! מחזיר מיד לתשלום כשהסל מלא
                 err_code = params.get("credit_card_error") or params.get("credit_card_message") or "סירוב"
                 log_step(call_id, phone, "CREDIT_CARD_ERROR", str(err_code), "הסליקה נכשלה/סורבה -> חוזר לתשלום בלי לאבד את הסל")
                 return initiate_checkout(session, prefix_chain="t-התשלום לא אושר או שחלה שגיאה בפרטי הכרטיס אנא נסו שוב")
