@@ -86,8 +86,8 @@ CACHE = {
     "products": [],
     "transactions": [],
     "cities": [],
-    "station_fee": 10.0,
-    "active_sale_id": None,
+    "station_fee": 12.0,
+    "active_sale": None,
     "last_loaded": 0.0,
     "is_loading": False
 }
@@ -656,7 +656,6 @@ def get_product_price_for_user(product: dict, user: Optional[dict]) -> str:
         sku_str = str(product.get("sku") or "").strip()
         sku_int = int(sku_str) if sku_str.isdigit() else sku_str
 
-        # חיפוש מדויק בטבלת הנחות (discounts)
         discs = CACHE.get("discounts", {})
         candidates = [
             (u_code, sku_str),
@@ -682,8 +681,7 @@ def get_product_price_for_user(product: dict, user: Optional[dict]) -> str:
     return selected_price
 
 def get_station_fee() -> float:
-    """בודק את גובה דמי הניהול במסד (price_list / CACHE) או ברירת מחדל 10"""
-    return float(CACHE.get("station_fee") or 10.0)
+    return float(CACHE.get("station_fee") or 12.0)
 
 def sync_user_in_cache(user_obj: dict):
     norm_p = normalize_phone(get_user_phone(user_obj))
@@ -715,8 +713,36 @@ def find_any_user_by_phone(phone_val: str) -> Optional[dict]:
         return _build_website_user_obj(web_prof, ivr_u)
     return ivr_u
 
+def _live_fetch_website_profile(norm_p: str) -> Optional[dict]:
+    if not norm_p:
+        return None
+    cached = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
+    if cached:
+        return cached
+    rows = sb_get("profiles", {"or": f"(phone.ilike.*{norm_p[-9:]}*,phone2.ilike.*{norm_p[-9:]}*)", "limit": "10"})
+    for p in rows:
+        if p.get("blocked") is True:
+            continue
+        if normalize_phone(p.get("phone")) == norm_p or normalize_phone(p.get("phone2")) == norm_p:
+            CACHE["website_profiles_by_phone"][norm_p] = p
+            return p
+    return None
+
+def _live_fetch_ivr_user(norm_p: str) -> Optional[dict]:
+    if not norm_p:
+        return None
+    cached = CACHE.get("users", {}).get(norm_p)
+    if cached:
+        return cached
+    rows = sb_get("ivr_users", {"phone": f"eq.{norm_p}", "is_active": "eq.true", "limit": "1"})
+    if rows:
+        u = rows[0]
+        u["source"] = "ivr"
+        CACHE["users"][norm_p] = u
+        return u
+    return None
+
 def resolve_caller_session(session: dict, phone: str):
-    """בדיקה מיידית מול ה-Cache בזיכרון (מהירות 0 שניות)"""
     if session.get("user") and session.get("orders_authenticated"):
         return
 
@@ -725,8 +751,8 @@ def resolve_caller_session(session: dict, phone: str):
         session["account_type"] = "none"
         return
 
-    web_prof = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
-    ivr_u = CACHE.get("users", {}).get(norm_p)
+    web_prof = _live_fetch_website_profile(norm_p)
+    ivr_u = _live_fetch_ivr_user(norm_p)
 
     if web_prof:
         session["user"] = _build_website_user_obj(web_prof, ivr_u)
@@ -751,7 +777,7 @@ def load_data_from_db():
         return
     CACHE["is_loading"] = True
     try:
-        # 1. בדיקת גובה דמי ניהול מתוך טבלת price_list אם קיימת
+        # בדיקת גובה דמי ניהול מ-price_list
         try:
             p_rows = sb_get("price_list", {"limit": "50"})
             fee_val = None
@@ -768,7 +794,7 @@ def load_data_from_db():
         except Exception:
             pass
 
-        # 2. בעלי חשבון באתר (profiles)
+        # בעלי חשבון באתר (profiles)
         web_by_phone = {}
         for p in sb_get("profiles"):
             if p.get("blocked") is True:
@@ -779,7 +805,7 @@ def load_data_from_db():
                     web_by_phone[ph] = p
         CACHE["website_profiles_by_phone"] = web_by_phone
 
-        # 3. בעלי חשבון טלפוני (ivr_users)
+        # בעלי חשבון טלפוני (ivr_users)
         users_dict = {}
         for u in sb_get("ivr_users"):
             if u.get("is_active") is False:
@@ -790,7 +816,7 @@ def load_data_from_db():
                 users_dict[ph] = u
         CACHE["users"] = users_dict
 
-        # 4. קודי קהילה
+        # קודי קהילה
         comm_dict = {}
         for cc in sb_get("community_codes"):
             code_val = normalize_code(cc.get("code"))
@@ -804,7 +830,7 @@ def load_data_from_db():
                 }
         CACHE["community_codes"] = comm_dict
 
-        # 5. הנחות מיוחדות (discounts)
+        # הנחות מיוחדות (discounts)
         disc_dict = {}
         for d in sb_get("discounts"):
             c_code = normalize_code(d.get("code"))
@@ -815,7 +841,7 @@ def load_data_from_db():
                 disc_dict[(c_code.lstrip("0"), p_sku)] = sp
         CACHE["discounts"] = disc_dict
 
-        # 6. קטגוריות
+        # קטגוריות
         cats_raw = sb_get("categories", {"order": "sort_order.asc"})
         cats = []
         for c in cats_raw:
@@ -825,11 +851,11 @@ def load_data_from_db():
                 cats.append({"category_id": c_key, "category_name": c_name, "sort_order": c.get("sort_order") or 0})
         CACHE["categories"] = cats
 
-        # 7. ערים
+        # ערים
         cities_raw = sb_get("cities", {"order": "sort_order.asc"})
         CACHE["cities"] = [{"city_name": str(ct.get("name") or "").strip()} for ct in cities_raw if str(ct.get("name") or "").strip()]
 
-        # 8. מוצרים
+        # מוצרים
         prods = []
         cat_keys_with_products = set()
         for p in sb_get("products", {"order": "sku.asc"}):
@@ -862,12 +888,13 @@ def load_data_from_db():
         if HIDE_EMPTY_CATEGORIES:
             CACHE["categories"] = [c for c in cats if c["category_id"].lower() in cat_keys_with_products]
 
-        # 9. מכירה פעילה
+        # מכירה פעילה
         sales_rows = sb_get("sales", {"order": "created_at.desc"})
         active_sale = next((s for s in sales_rows if not s.get("is_locked")), None) or (sales_rows[0] if sales_rows else None)
+        CACHE["active_sale"] = active_sale
         CACHE["active_sale_id"] = active_sale.get("id") if active_sale else None
 
-        # 10. הזמנות
+        # הזמנות
         txs = []
         for t in sb_get("orders", {"order": "created_at.desc"}):
             txs.append({
@@ -922,7 +949,7 @@ def _find_matching_website_profile(phone: str) -> Optional[dict]:
     norm_p = normalize_phone(phone)
     if not norm_p:
         return None
-    return CACHE.get("website_profiles_by_phone", {}).get(norm_p)
+    return _live_fetch_website_profile(norm_p)
 
 def save_new_user_to_db(user_data: dict):
     phone = normalize_phone(user_data.get("phone") or "")
@@ -999,7 +1026,7 @@ def update_user_in_db(user_data: dict):
     }
     sb_patch("ivr_users", {"phone": f"eq.{phone}"}, patch_data)
 
-def log_transaction_to_db(session_data: dict):
+def log_transaction_to_db(session_data: dict, is_successful: bool = True):
     user = session_data.get("user") or {}
     cart = session_data.get("cart", [])
     fee = get_station_fee()
@@ -1014,8 +1041,12 @@ def log_transaction_to_db(session_data: dict):
     buyer_name = get_user_name(user) or "מאזין"
     city = get_user_city(user)
     addr = get_user_address(user)
-    base_station = f"{city} - {addr}".strip(" -") if (city or addr) else "הזמנה טלפונית"
-    station = f"{base_station} (טלפוני)"
+    
+    # תחנה מקבלת אך ורק את עיר/כתובת המשתמש או את אזור/פרטי המכירה (ללא הכיתוב 'הזמנה טלפונית')
+    station = f"{city} - {addr}".strip(" -")
+    if not station:
+        act_sale = CACHE.get("active_sale") or {}
+        station = act_sale.get("region") or act_sale.get("name") or "חלוקה מרכזית"
 
     order_items = []
     desc_parts = []
@@ -1034,7 +1065,12 @@ def log_transaction_to_db(session_data: dict):
 
     desc_parts.append("דמי ניהול נקודת מכירה")
 
-    order_id = f"IVR{int(time.time() * 1000)}{random.randint(10, 99)}"
+    order_id = session_data.get("active_order_id")
+    if not order_id:
+        order_id = f"IVR{int(time.time() * 1000)}{random.randint(10, 99)}"
+        session_data["active_order_id"] = order_id
+
+    # אופן התשלום מקבל את הסיווג הטלפוני
     order_row = {
         "id": order_id,
         "buyer_id": buyer_id,
@@ -1044,12 +1080,12 @@ def log_transaction_to_db(session_data: dict):
         "items": order_items,
         "items_desc": ", ".join(desc_parts),
         "total": total_sum,
-        "method": "הזמנה טלפונית - נדרים פלוס",
+        "method": "אשראי - טלפוני",
         "sale_id": CACHE.get("active_sale_id"),
-        "status": "נקלטה במערכת",
+        "status": "נקלטה במערכת" if is_successful else "ממתין לתשלום",
         "transaction_id": str(session_data.get("call_id") or "")
     }
-    sb_insert("orders", order_row)
+    sb_insert("orders", order_row, upsert=True, on_conflict="id")
 
     CACHE["transactions"].insert(0, {
         "transaction_id": order_row["id"],
@@ -1418,7 +1454,6 @@ def show_category_products_menu(session: dict, prefix_chain: str = "") -> Respon
         p for p in CACHE["products"]
         if str(p.get("category_key", "")).strip().lower() in [cat_key, cat_name]
     ]
-    # סעיף 2: אם אין מוצרים בקטגוריה, משמיע 096 (אין מוצרים) וחוזר לקטגוריות
     if not filtered:
         return show_categories(session, prefix_chain=audio_file("096") if USE_AUDIO_FILES else "t-לא נמצאו מוצרים בקטגוריה זו")
 
@@ -1525,7 +1560,7 @@ def add_product_to_cart_final(session: dict) -> Response:
     msg = f"נבחרו {qty} מוצרים, סהכ לתשלום {format_price(item_total)} שקלים. למוצר הבא הקישו 1, לחזרה לתפריט הקישו 2, למעבר לתשלום הקישו 9"
     return yemot_read(msg, "after_add_choice", opts_menu(1, 1, 5))
 
-def initiate_checkout(session: dict) -> Response:
+def initiate_checkout(session: dict, prefix_chain: str = "") -> Response:
     cart = session.get("cart", [])
     if not cart:
         return show_categories(session, prefix_chain=audio_file("119") if USE_AUDIO_FILES else "t-סל הקניות שלך ריק")
@@ -1539,13 +1574,12 @@ def initiate_checkout(session: dict) -> Response:
     session["step"] = "CONFIRM_CHECKOUT_FEE"
 
     if USE_AUDIO_FILES:
-        # בדיקה האם הסכום שונה מ-10 להקראה מדויקת
         fee_part = audio_file("026") if fee == 10.0 else f"t-על כל הזמנה תחויבו בנוסף לתשלום הכולל סך של {fee_str} שקלים דמי ניהול תחנה"
-        chain = sound_seq(fee_part, audio_file("027"), yemot_amount(total_str), audio_file("025"))
+        chain = sound_seq(prefix_chain, fee_part, audio_file("027"), yemot_amount(total_str), audio_file("025"))
         return yemot_read_chain(chain, "checkout_confirm_choice", opts_menu(1, 1, 6, allow_star=True))
 
     chain = f"t-על כל הזמנה תחויבו בנוסף לתשלום הכולל סך של {fee_str} שקלים דמי ניהול תחנה הסכום לתשלום הינו.n-{total_str}.t-שקלים לאישור הקישו 1 לביטול הקישו 2"
-    return yemot_read_chain(chain, "checkout_confirm_choice", opts_menu(1, 1, 6, allow_star=True))
+    return yemot_read_chain(sound_seq(prefix_chain, chain), "checkout_confirm_choice", opts_menu(1, 1, 6, allow_star=True))
 
 def finish_checkout(session: dict, background_tasks: BackgroundTasks) -> Response:
     cart = session.get("cart", [])
@@ -1559,23 +1593,13 @@ def finish_checkout(session: dict, background_tasks: BackgroundTasks) -> Respons
     total_sum = session.get("total_sum_with_fee") or (cart_sum + fee)
     total_str = format_price(total_sum)
 
-    user = session.get("user") or {}
-    user_phone = get_user_phone(user) or phone
-    delete_abandoned_cart(user_id=user_phone, phone=phone)
-    session["checkout_completed"] = True
+    # שמירת ההזמנה בסטטוס ראשוני
+    log_transaction_to_db(session, is_successful=True)
+    log_step(call_id, phone, "CHECKOUT_REDIRECT", "1", f"העברה לסליקת אשראי בנדרים פלוס על סך {total_str} ש\"ח")
 
-    log_step(call_id, phone, "CHECKOUT", "1", f"סליקה בנדרים פלוס בסך {total_str} ש\"ח (דמי ניהול: {fee} ש\"ח)")
-    background_tasks.add_task(log_transaction_to_db, dict(session))
-    background_tasks.add_task(log_general_event, call_id, phone, "הזמנה הושלמה - מעבר לסליקה", f"סה\"כ {total_str} ש\"ח")
-
-    if call_id in SESSIONS:
-        del SESSIONS[call_id]
-
+    part1 = audio_file("028") if USE_AUDIO_FILES else "t-הינכם מועברים לתשלום"
     credit_card_cmd = f"credit_card={CREDIT_CARD_PROVIDER},{total_str},{CREDIT_CARD_MAX_PAYMENTS},{CREDIT_CARD_CURRENCY},,,,{CREDIT_CARD_REGISTER_NO}"
-    if USE_AUDIO_FILES:
-        return Response(content=f"id_list_message={audio_file('028')}&{credit_card_cmd}", media_type="text/plain; charset=utf-8")
-
-    return Response(content=f"id_list_message=t-הינכם מועברים לתשלום&{credit_card_cmd}", media_type="text/plain; charset=utf-8")
+    return Response(content=f"id_list_message={part1}&{credit_card_cmd}", media_type="text/plain; charset=utf-8")
 
 def show_personal_area_menu(session: dict, prefix_chain: str = "") -> Response:
     session["step"] = "PERSONAL_AREA_MENU"
@@ -1763,7 +1787,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
     session["auth_target"] = target
     resolve_caller_session(session, phone)
 
-    # 1. רשום באתר -> מחובר אוטומטית מיד!
     if session.get("orders_authenticated") and session.get("user"):
         if target == "PERSONAL_UPDATE":
             return show_update_field_step(session, "UPD_NAME_MENU")
@@ -1771,7 +1794,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
             return show_tx_history_list(session)
         return check_abandoned_cart_or_proceed(session)
 
-    # 2. רשום בטלפון -> סיסמה בלבד (011)
     ivr_u = session.get("pending_login_user")
     if ivr_u:
         saved_pass = get_user_password(ivr_u)
@@ -1781,7 +1803,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
         session["step"] = "LOGIN_PASS"
         return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
 
-    # 3. לא רשום -> רישום מיד על המספר המחייג
     reg_ret = "PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
     return start_registration_on_caller(session, phone, return_to=reg_ret)
 
@@ -1829,6 +1850,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         token = params.get("token") or YEMOT_TOKEN
         api_ext = params.get("ApiExtension", "").strip()
 
+        # ניתוק שיחה
         if params.get("hangup") == "yes":
             ext_hangup = params.get("ApiHangupExtension", "")
             sess = SESSIONS.get(call_id)
@@ -1837,7 +1859,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 u = sess.get("user") or {}
                 uid = get_user_phone(u) or phone
                 save_abandoned_cart(uid, phone, sess["cart"], u if u else None)
-                background_tasks.add_task(log_general_event, call_id, phone, "ניתוק באמצע הזמנה", f"נשמר סל ב-ivr_abandoned_carts בשלוחה {ext_hangup}")
+                background_tasks.add_task(log_general_event, call_id, phone, "ניתוק באמצע הזמנה", f"סל נשמר בהמתנה בשלוחה {ext_hangup}")
                 log_step(call_id, phone, "HANGUP", "", f"ניתוק באמצע הזמנה (שלוחה {ext_hangup}) -> סל נשמר")
             else:
                 log_step(call_id, phone, "HANGUP", "", f"השיחה נותקה בשלוחה {ext_hangup}")
@@ -1854,6 +1876,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 "checkout_completed": False,
                 "incomplete_logged": False,
                 "pending_login_user": None,
+                "active_order_id": None,
                 "cart": [],
                 "selected_cat": None,
                 "selected_cat_key": None,
@@ -1872,7 +1895,6 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             }
             log_step(call_id, phone, "NEW_CALL", "", "פתיחת שיחה חדשה")
             background_tasks.add_task(log_general_event, call_id, phone, "כניסה לשיחה", "התחלת שיחה חדשה")
-            # רענון נתונים אסינכרוני לחלוטין ברקע (בלי שום השהיה לשיחה)
             if time.time() - CACHE.get("last_loaded", 0.0) > 120 and not CACHE.get("is_loading"):
                 background_tasks.add_task(load_data_from_db)
 
@@ -1880,10 +1902,31 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         resolve_caller_session(session, phone)
         step = session["step"]
 
+        # ---------------------------------------------------------
+        # בדיקת חזרה מסליקת אשראי (הצלחה או שגיאה)
+        # ---------------------------------------------------------
+        cc_status = params.get("credit_card_status") or params.get("credit_card_success")
+        if cc_status is not None:
+            status_clean = str(cc_status).strip().upper()
+            if status_clean in ["OK", "1", "TRUE", "SUCCESS"]:
+                log_step(call_id, phone, "CREDIT_CARD_RETURN", status_clean, "הסליקה אושרה בהצלחה!")
+                session["checkout_completed"] = True
+                u = session.get("user") or {}
+                uid = get_user_phone(u) or phone
+                delete_abandoned_cart(user_id=uid, phone=phone)
+                # עדכון סופי של ההזמנה ב-orders
+                log_transaction_to_db(session, is_successful=True)
+                return yemot_msg("תשלומכם נקלט בהצלחה במערכת, תודה ולהתראות!", extra_params="go_to_folder=hangup")
+            else:
+                # שגיאה / סירוב באשראי -> לא מוציא מההזמנה, אלא מחזיר אותו מיד לתשלום
+                err_code = params.get("credit_card_error") or params.get("credit_card_message") or "סירוב"
+                log_step(call_id, phone, "CREDIT_CARD_ERROR", str(err_code), "הסליקה נכשלה/סורבה -> חוזר לתשלום בלי לאבד את הסל")
+                return initiate_checkout(session, prefix_chain="t-התשלום לא אושר או שחלה שגיאה בפרטי הכרטיס אנא נסו שוב")
+
         non_api_params = {k: v for k, v in params.items() if not k.startswith("Api")}
         print(f"[REQ ext={api_ext or '/'} ep={'D' if from_tzintuk_endpoint else '/'}] שיחה:{str(call_id)[-6:]} | טל:{phone} | סוג={session.get('account_type')} | שלב={step} | פרמטרים={non_api_params}", flush=True)
 
-        # שחזור וחזרה אוטומטית משלוחה /C -> /D
+        # שחזור וחזרה משלוחה /C -> /D
         is_awaiting_c = step in ["REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]
         if is_awaiting_c or (from_tzintuk_endpoint and "reg_password" not in params and "reg_end_choice" not in params and step in ["WELCOME", "REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]):
             pending_c = pop_pending_tzintuk(call_id, phone)
@@ -2018,7 +2061,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return show_welcome(session, prefix_chain=err_wrong_key)
 
         # ---------------------------------------------------------
-        # גיבוי הזנת טלפון ידנית (רק למספר חסוי) + סיסמה לבעל חשבון טלפוני
+        # הזנת טלפון ידנית (למספר חסוי בלבד) + סיסמה
         # ---------------------------------------------------------
         elif step == "LOGIN_PHONE":
             if is_back:
