@@ -46,7 +46,7 @@ ALLOWED_PHONES_WHEN_CLOSED = [
 ]
 
 # 2. שימוש בקבצי הקלטה מהתיקייה הראשית (True = השמעת הקלטות מערכת)
-USE_AUDIO_FILES = False
+USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
 # 3. הסתרת קטגוריות ריקות שאין בהן מוצרים (False = להציג הכל)
