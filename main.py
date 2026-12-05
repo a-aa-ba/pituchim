@@ -44,7 +44,7 @@ ALLOWED_PHONES_WHEN_CLOSED = [
     "0529999999"
 ]
 
-# 2. הגדרות שמע - רק הקבצים המאושרים יושמעו מתיקיית ההקלטות, וכל השאר TTS
+# 2. הגדרות שמע - רק הקבצים המאושרים יושמעו מתיקיית ההקלטות (ובחסרון - TTS אוטומטי)
 USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
@@ -91,6 +91,7 @@ CACHE = {
     "station_fee": 10.0,
     "active_sale": None,
     "active_sale_id": None,
+    "yemot_audio_stems": None,
     "last_loaded": 0.0,
     "is_loading": False
 }
@@ -266,43 +267,48 @@ def normalize_phone(val: Any) -> str:
     return digits
 
 # -------------------------------------------------------------------
-# בדיקת קבצי השמע בימות + פונקציות השמעה (ללא דריסת TTS אוטומטית)
+# בדיקת קבצי השמע מול ימות (דיווח ללוג + החלפה אוטומטית ל-TTS בחסרון)
 # -------------------------------------------------------------------
-def check_yemot_audio_files() -> dict:
-    """בדיקה דיאגנוסטית בלבד לתיקיות ימות המשיח (לדוח /check-audio וללוג)"""
-    report = {}
+def check_yemot_audio_files():
     if not YEMOT_TOKEN:
-        return {"error": "YEMOT_TOKEN חסר"}
-    for path_try in [f"ivr2:/{AUDIO_FOLDER}", "ivr2:/", "ivr2:/Messages"]:
-        try:
-            r = requests.get("https://www.call2all.co.il/ym/api/GetIVR2Dir", params={"token": YEMOT_TOKEN, "path": path_try}, timeout=10)
-            j = r.json()
-            raw_names = [str(f.get("name") or "") for f in (j.get("files") or [])]
-            dirs = [str(d.get("name") or "") for d in (j.get("dirs") or [])]
-            report[path_try] = {
-                "status": j.get("responseStatus"),
-                "message": j.get("message"),
-                "files": raw_names,
-                "dirs": dirs
-            }
-            if path_try == f"ivr2:/{AUDIO_FOLDER}":
-                stems = {os.path.splitext(n)[0].strip() for n in raw_names}
-                missing = sorted([f for f in AVAILABLE_AUDIO_FILES if f not in stems])
-                print(f"[AUDIO CHECK] '{path_try}' status={j.get('responseStatus')} | קבצים={raw_names[:30]}", flush=True)
-                if j.get("responseStatus") == "OK" and missing:
-                    print(f"[AUDIO MISSING ERROR] קבצים שמוגדרים בקוד אך לא נמצאו בתיקייה: {missing}", flush=True)
-        except Exception as e:
-            report[path_try] = {"error": str(e)}
-    return report
+        print("[AUDIO CHECK ERROR] YEMOT_TOKEN חסר", flush=True)
+        return
+    try:
+        r = requests.get("https://www.call2all.co.il/ym/api/GetIVR2Dir", params={"token": YEMOT_TOKEN, "path": f"ivr2:/{AUDIO_FOLDER}"}, timeout=10)
+        j = r.json()
+        if j.get("responseStatus") != "OK":
+            print(f"[AUDIO CHECK WARNING] לא ניתן לקרוא תיקייה 'ivr2:/{AUDIO_FOLDER}': {j.get('message')}", flush=True)
+            return
+
+        raw_names = [str(f.get("name") or "") for f in (j.get("files") or [])]
+        if not raw_names:
+            print(f"[AUDIO CHECK WARNING] תיקייה 'ivr2:/{AUDIO_FOLDER}' החזירה 0 קבצים - שומר על מצב ברירת מחדל", flush=True)
+            return
+
+        stems = {os.path.splitext(n)[0].strip() for n in raw_names}
+        CACHE["yemot_audio_stems"] = stems
+
+        missing = sorted([f for f in AVAILABLE_AUDIO_FILES if f not in stems])
+        print(f"[AUDIO CHECK] 'ivr2:/{AUDIO_FOLDER}' | סה\"כ קבצים={len(raw_names)} | נמצאו={sorted(list(stems))[:35]}", flush=True)
+        if missing:
+            print(f"[AUDIO MISSING ERROR] הקבצים הבאים חסרים בתיקייה '/{AUDIO_FOLDER}' ויושמעו ב-TTS אוטומטית: {missing}", flush=True)
+        else:
+            print(f"[AUDIO CHECK OK] כל {len(AVAILABLE_AUDIO_FILES)} ההקלטות המאושרות נמצאו!", flush=True)
+    except Exception as e:
+        print(f"[AUDIO CHECK EXC] {e}", flush=True)
 
 def sound_seq(*items: str) -> str:
     return ".".join([x for x in items if x])
 
 def audio_or_tts(file_num: str, fallback_text: str = "") -> str:
-    """משמיע תמיד f-/הודעות מערכת/XXX אם ברשימה המאושרת, ו-TTS לשאר"""
-    if USE_AUDIO_FILES and file_num in AVAILABLE_AUDIO_FILES:
-        return f"f-/{AUDIO_FOLDER}/{file_num}"
+    """אם הקובץ מאושר ונמצא בימות -> קובץ. אם חסר -> מדפיס ללוג ומחליף ל-TTS."""
     clean_txt = clean_tts(fallback_text)
+    if USE_AUDIO_FILES and file_num in AVAILABLE_AUDIO_FILES:
+        stems = CACHE.get("yemot_audio_stems")
+        if stems is not None and file_num not in stems:
+            print(f"[AUDIO PLAYBACK ERROR] קובץ '{file_num}' חסר בימות ('/{AUDIO_FOLDER}') -> עובר להקראה רובוטית", flush=True)
+            return f"t-{clean_txt}" if clean_txt else ""
+        return f"f-/{AUDIO_FOLDER}/{file_num}"
     return f"t-{clean_txt}" if clean_txt else ""
 
 def yemot_num(val) -> str:
@@ -711,10 +717,6 @@ async def refresh_cache():
     load_data_from_db()
     return {"status": "success", "products_count": len(CACHE["products"]), "categories_count": len(CACHE["categories"]), "cities_count": len(CACHE["cities"]), "station_fee": CACHE["station_fee"]}
 
-@app.get("/check-audio")
-async def check_audio():
-    return check_yemot_audio_files()
-
 def log_general_event(call_id: str, phone: str, event_type: str, details: str):
     sb_insert("ivr_logs", {"call_id": str(call_id), "phone": str(phone), "event_type": event_type, "details": details})
 
@@ -883,7 +885,8 @@ def show_cities_menu(session: dict, target_step: str, var_name: str, prefix_chai
         return show_update_field_step(session, "UPD_ADDR_MENU", prefix_chain="t-לא הוגדרו ערים ברשימה")
 
     max_d = max(1, len(str(len(cities))))
-    print(f"[CITIES MENU] סה\"כ ערים={len(cities)} | max_d={max_d}", flush=True)
+    opts = opts_menu(max_d, 1, 8, allow_star=True)
+    print(f"[CITIES MENU] סה\"כ ערים={len(cities)} | max_d={max_d} | opts={opts}", flush=True)
     session["step"] = target_step
 
     parts = [prefix_chain, audio_or_tts("005", "אנא בחרו את עיר המגורים שלכם")]
@@ -892,7 +895,7 @@ def show_cities_menu(session: dict, target_step: str, var_name: str, prefix_chai
         p13 = audio_or_tts("013", f"ל{c_name}")
         p14 = audio_or_tts("014", f"הקישו {i}")
         parts.extend([p13, f"t-{c_name}" if p13.startswith("f-") else "", p14, f"n-{i}" if p14.startswith("f-") else ""])
-    return yemot_read_chain(sound_seq(*parts), var_name, opts_menu(max_d, 1, 7, allow_star=True))
+    return yemot_read_chain(sound_seq(*parts), var_name, opts)
 
 def check_abandoned_cart_or_proceed(session: dict) -> Response:
     user = session.get("user", {})
@@ -1139,7 +1142,6 @@ def start_registration_on_caller(session: dict, caller_phone: str, return_to: st
     norm_p = normalize_phone(caller_phone)
     if norm_p and norm_p.isdigit() and len(norm_p) >= 9:
         session["reg_data"]["phone"] = norm_p
-        # הפרדה נקייה: קודם משמיע רק 001 (ללא שרשור) ואז עובר ל-004
         session["step"] = "REG_INTRO"
         return yemot_read("מספר הטלפון שלכם אינו מופיע במערכת הינכם מועברים לרישום", "reg_intro", "no,1,1,1,No,no,no,,,1,Ok,GO,,no", "001")
     session["step"] = "REG_PHONE"
