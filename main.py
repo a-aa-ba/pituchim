@@ -1,3 +1,5 @@
+
+
 import os
 import re
 import json
@@ -6,6 +8,7 @@ import html
 import base64
 import random
 import smtplib
+import tempfile
 import requests
 import subprocess
 import traceback
@@ -19,7 +22,7 @@ from fastapi.responses import Response
 import imageio_ffmpeg
 import speech_recognition as sr
 
-app = FastAPI(title="Yemot Sales IVR System - Clean Audio/TTS")
+app = FastAPI(title="Yemot Sales IVR System - Robust Audio/TTS Hybrid")
 
 app.add_middleware(
     CORSMiddleware,
@@ -43,7 +46,7 @@ ALLOWED_PHONES_WHEN_CLOSED = [
     "0529999999"
 ]
 
-# 2. הגדרות שמע - רק הקבצים המאושרים יושמעו מתיקיית ההקלטות, וכל השאר TTS
+# 2. הגדרות שמע - אם מוגדר True יחפש הקלטות, ואם חסר יעבור לרובוטי (TTS) אוטומטית
 USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
@@ -154,7 +157,7 @@ STEP_PARAM_MAP = {
 }
 
 # -------------------------------------------------------------------
-# 0. חיבור ל-Supabase
+# חיבור ל-Supabase
 # -------------------------------------------------------------------
 def sb_headers(extra: Optional[dict] = None) -> dict:
     h = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
@@ -213,7 +216,7 @@ def sb_delete(table: str, filters: dict):
         print(f"[Supabase DELETE:{table} EXC] {e}", flush=True)
 
 # -------------------------------------------------------------------
-# לוגר ועזר
+# עזר וניקוי
 # -------------------------------------------------------------------
 def log_step(call_id: str, phone: str, step: str, user_input: str, action: str):
     ts = datetime.now().strftime("%H:%M:%S")
@@ -285,6 +288,16 @@ def check_yemot_audio_files():
     except Exception as e:
         print(f"[AUDIO CHECK EXC] {e}", flush=True)
 
+def sound_seq(*parts: str) -> str:
+    cleaned = []
+    for p in parts:
+        if not p:
+            continue
+        s = str(p).strip().strip(".")
+        if s:
+            cleaned.append(s)
+    return ".".join(cleaned)
+
 def audio_file(file_num: str) -> str:
     return f"f-{AUDIO_FOLDER}/{file_num}"
 
@@ -293,6 +306,7 @@ def audio_or_tts(file_num: str, fallback_text: str = "") -> str:
     if USE_AUDIO_FILES and file_num in AVAILABLE_AUDIO_FILES:
         stems = CACHE.get("yemot_audio_stems")
         if stems is not None and file_num not in stems:
+            # הקובץ חסר בימות -> חוזר להקראה רובוטית (TTS) כמבוקש!
             return f"t-{clean_txt}" if clean_txt else ""
         return audio_file(file_num)
     return f"t-{clean_txt}" if clean_txt else ""
@@ -352,6 +366,89 @@ def yemot_msg(text: str, file_num: str = "", prefix_chain: str = "", extra_param
     sound_str = sound_seq(prefix_chain, audio_or_tts(file_num, text))
     suffix = f"&{extra_params}" if extra_params else ""
     return yemot_resp(f"id_list_message={sound_str}&rate=3&tts_rate=3{suffix}")
+
+# -------------------------------------------------------------------
+# הורדת שמע ותמלול (STT) מהקלטות ימות המשיח
+# -------------------------------------------------------------------
+def download_audio_bytes_from_yemot(rec_path: str, token: str) -> bytes:
+    if not rec_path or not token:
+        return b""
+    raw_path = str(rec_path).strip()
+    if raw_path.startswith("http://") or raw_path.startswith("https://"):
+        try:
+            r = requests.get(raw_path, timeout=15)
+            if r.status_code == 200 and r.content and not r.content.lstrip().startswith(b"{"):
+                return r.content
+        except Exception as e:
+            print(f"[YEMOT DOWNLOAD URL EXC] {e}", flush=True)
+        return b""
+
+    candidates = []
+    if raw_path.startswith("ivr2:"):
+        candidates.append(raw_path)
+    else:
+        clean_p = raw_path if raw_path.startswith("/") else f"/{raw_path}"
+        candidates.append(f"ivr2:{clean_p}")
+        candidates.append(f"ivr2:{raw_path.lstrip('/')}")
+
+    for ym_path in dict.fromkeys(candidates):
+        try:
+            r = requests.get(
+                "https://www.call2all.co.il/ym/api/DownloadFile",
+                params={"token": token, "path": ym_path},
+                timeout=15
+            )
+            if r.status_code == 200 and r.content:
+                head = r.content[:200].lstrip()
+                if head.startswith(b"{") or head.startswith(b"<html") or head.startswith(b"<!DOCTYPE"):
+                    continue
+                return r.content
+        except Exception as e:
+            print(f"[YEMOT DOWNLOAD EXC] path={ym_path} err={e}", flush=True)
+    return b""
+
+def transcribe_audio_file_from_yemot(rec_path: str, token: str) -> str:
+    audio_bytes = download_audio_bytes_from_yemot(rec_path, token)
+    if not audio_bytes:
+        return ""
+
+    src_path = ""
+    wav_path = ""
+    try:
+        ext = os.path.splitext(str(rec_path).strip())[1] or ".wav"
+        with tempfile.NamedTemporaryFile(delete=False, suffix=ext) as f_in:
+            f_in.write(audio_bytes)
+            src_path = f_in.name
+
+        wav_path = src_path + "_pcm.wav"
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        proc = subprocess.run(
+            [ffmpeg_exe, "-y", "-i", src_path, "-ar", "16000", "-ac", "1", "-c:a", "pcm_s16le", wav_path],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=20
+        )
+        if proc.returncode != 0 or not os.path.exists(wav_path):
+            print(f"[FFMPEG ERR] rc={proc.returncode} err={proc.stderr.decode(errors='ignore')[:300]}", flush=True)
+            return ""
+
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(wav_path) as source:
+            audio_data = recognizer.record(source)
+        text = recognizer.recognize_google(audio_data, language="he-IL")
+        return str(text or "").strip()
+    except sr.UnknownValueError:
+        return ""
+    except Exception as e:
+        print(f"[TRANSCRIBE EXC] {e}", flush=True)
+        return ""
+    finally:
+        for p in (src_path, wav_path):
+            if p and os.path.exists(p):
+                try:
+                    os.remove(p)
+                except Exception:
+                    pass
 
 # -------------------------------------------------------------------
 # סלים, צינתוקים, נתונים
@@ -442,51 +539,6 @@ def pop_pending_tzintuk(call_id: str, phone: str) -> Optional[dict]:
         disk.pop(k, None)
     _save_json_file(PENDING_FILE, disk)
     return found if (found and (now - found.get("timestamp", 0)) <= 600) else None
-
-def convert_audio_to_pcm_wav(input_path: str, output_path: str) -> bool:
-    try:
-        subprocess.run([imageio_ffmpeg.get_ffmpeg_exe(), "-y", "-i", input_path, "-af", "highpass=f=200,lowpass=f=3400,afftdn,dynaudnorm", "-ar", "16000", "-ac", "1", "-f", "wav", output_path], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        return True
-    except Exception:
-        return False
-
-def download_audio_bytes_from_yemot(my_rec_path: str, token: str = None) -> Optional[bytes]:
-    if not my_rec_path or not isinstance(my_rec_path, str):
-        return None
-    active_token = (token or YEMOT_TOKEN or "").strip()
-    raw_path = str(my_rec_path).strip().replace("Digits-", "").replace("val_name-", "").strip()
-    if raw_path.startswith("ivr2:"):
-        raw_path = raw_path[5:]
-    clean_path = "/" + raw_path.lstrip('/')
-    for try_path in [f"ivr2:{clean_path}", clean_path]:
-        try:
-            r = requests.get(f"https://www.call2all.co.il/ym/api/DownloadFile?token={active_token}&path={urllib.parse.quote(try_path, safe=':/')}", timeout=10)
-            if r.status_code == 200 and len(r.content) >= 100 and not r.content.startswith(b'<'):
-                return r.content
-        except Exception:
-            pass
-    return None
-
-def transcribe_audio_file_from_yemot(my_rec_path: str, token: str = None) -> str:
-    audio_bytes = download_audio_bytes_from_yemot(my_rec_path, token)
-    if not audio_bytes:
-        return ""
-    temp_audio, converted_wav = f"downloaded_{os.getpid()}.file", f"converted_{os.getpid()}.wav"
-    try:
-        with open(temp_audio, "wb") as f:
-            f.write(audio_bytes)
-        target_wav = converted_wav if convert_audio_to_pcm_wav(temp_audio, converted_wav) else temp_audio
-        recognizer = sr.Recognizer()
-        with sr.AudioFile(target_wav) as source:
-            text = recognizer.recognize_google(recognizer.record(source), language='he-IL')
-            return text.strip() if text else ""
-    except Exception:
-        return ""
-    finally:
-        for p in (temp_audio, converted_wav):
-            if os.path.exists(p):
-                try: os.remove(p)
-                except: pass
 
 def parse_product_attributes(raw_opts: Any) -> List[dict]:
     if not raw_opts or not isinstance(raw_opts, list):
@@ -1320,10 +1372,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return yemot_read("להשארת הודעה לגבאי אנא הקישו את מספר הטלפון שלכם לצורך הזיהוי שלכם", "gabai_auth_phone", opts_digits_confirm(10, 1, 6, allow_star=True))
             return show_welcome(session, prefix_chain=err_wrong_key)
 
-        # מעבר מ-REG_INTRO (הודעה 001) אל REG_NAME (הקלטה 004)
         elif step == "REG_INTRO":
             if is_back:
-                return show_personal_area_menu(session) if session.get("reg_return_to") == "PERSONAL_AREA_MENU" else show_welcome(session, return_to_root=from_tzintuk_endpoint)
+                return show_personal_area_menu(session) if session.get("reg_return_to"] == "PERSONAL_AREA_MENU" else show_welcome(session, return_to_root=from_tzintuk_endpoint)
             session["step"] = "REG_NAME"
             return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
 
@@ -1905,3 +1956,4 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
     except Exception as e:
         print(f"[CRITICAL ERROR] {e}\n{traceback.format_exc()}", flush=True)
         return show_welcome(SESSIONS.get(call_id, {}), prefix_chain="t-אירעה שגיאה זמנית")
+
