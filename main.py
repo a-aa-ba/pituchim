@@ -1,4 +1,5 @@
 
+
 import os
 import re
 import json
@@ -20,7 +21,7 @@ from fastapi.responses import Response, JSONResponse
 import imageio_ffmpeg
 import speech_recognition as sr
 
-app = FastAPI(title="Yemot Sales IVR System - Hybrid Audio/TTS")
+app = FastAPI(title="Yemot Sales IVR System - Full Voice Synced")
 
 app.add_middleware(
     CORSMiddleware,
@@ -30,22 +31,20 @@ app.add_middleware(
 )
 
 # ===================================================================
-# 1. הגדרה לפתיחה/סגירה של שלוחות תפריט ראשי (True = פתוח, False = סגור)
+# 1. הגדרה לפתיחה/סגירה של שלוחות תפריט ראשי
 OPEN_BRANCHES = {
-    "1": True,   # שלוחה 1: הודעות
-    "2": True,   # שלוחה 2: הזמנות
-    "3": True,   # שלוחה 3: אזור אישי
-    "4": True,   # שלוחה 4: רישום לצינתוקים כללי
-    "5": True    # שלוחה 5: השארת הודעה לגבאי
+    "1": True,
+    "2": True,
+    "3": True,
+    "4": True,
+    "5": True
 }
 
-# רשימת מספרי טלפון שמורשים להיכנס למערכת גם כשהשלוחה סגורה (VIP)
 ALLOWED_PHONES_WHEN_CLOSED = [
-    "0533160009",
-    "0527123207"
+    "0501234567",
+    "0529999999"
 ]
 
-# 2. הגדרות שמע - רשימת הקבצים המוקלטים המאושרים בלבד!
 USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
@@ -56,11 +55,9 @@ AVAILABLE_AUDIO_FILES = {
     "028", "041"
 }
 
-# 3. השמעת כל הקטגוריות
 HIDE_EMPTY_CATEGORIES = False
 # ===================================================================
 
-# הגדרות ימות המשיח ו-Supabase
 YEMOT_TOKEN = os.environ.get("YEMOT_TOKEN", "093136538:112131")
 OTP_YEMOT_TOKEN = os.environ.get("OTP_YEMOT_TOKEN", YEMOT_TOKEN)
 OTP_CALLER_ID = os.environ.get("OTP_CALLER_ID", "")
@@ -68,18 +65,16 @@ OTP_CALLER_ID = os.environ.get("OTP_CALLER_ID", "")
 SUPABASE_URL = os.environ.get("SUPABASE_URL", "https://aijsmemxlnbnqjsbszby.supabase.co").rstrip("/")
 SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
-# הגדרות מייל לשליחת הודעה לגבאי
 SMTP_HOST = os.environ.get("SMTP_HOST", "smtp.gmail.com")
 SMTP_PORT = int(os.environ.get("SMTP_PORT", "587"))
 SMTP_USER = os.environ.get("SMTP_USER", "")
 SMTP_PASS = os.environ.get("SMTP_PASS", "")
 GABAI_EMAIL = os.environ.get("GABAI_EMAIL", "")
 
-# הגדרות סליקת אשראי (נדרים פלוס, תשלום 1 בלבד)
 CREDIT_CARD_PROVIDER = "nedarim_plus"
 CREDIT_CARD_REGISTER_NO = "4001388"
 CREDIT_CARD_MAX_PAYMENTS = "1"
-CREDIT_CARD_CURRENCY = os.environ.get("CREDIT_CARD_CURRENCY", "1")  # 1 = שקל
+CREDIT_CARD_CURRENCY = os.environ.get("CREDIT_CARD_CURRENCY", "1")
 
 PENDING_FILE = "/tmp/pending_tzintuk_returns.json"
 SAVED_CARTS_FILE = "/tmp/saved_carts.json"
@@ -158,7 +153,7 @@ STEP_PARAM_MAP = {
 }
 
 # -------------------------------------------------------------------
-# 0. חיבור ישיר ל-Supabase REST API
+# חיבור ישיר ל-Supabase REST API
 # -------------------------------------------------------------------
 def sb_headers(extra: Optional[dict] = None) -> dict:
     h = {
@@ -233,7 +228,7 @@ def sb_delete(table: str, filters: dict):
         print(f"[Supabase DELETE:{table} EXC] {e}", flush=True)
 
 # -------------------------------------------------------------------
-# לוגר מרוכז + ניהול סלי קניות וצינתוקים
+# לוגר ועזר
 # -------------------------------------------------------------------
 def log_step(call_id: str, phone: str, step: str, user_input: str, action: str):
     ts = datetime.now().strftime("%H:%M:%S")
@@ -250,246 +245,10 @@ def get_public_base_url(request: Request) -> str:
         return f"{proto}://{host}"
     return str(request.base_url).rstrip("/")
 
-def _load_json_file(path: str) -> dict:
-    if os.path.exists(path):
-        try:
-            with open(path, "r", encoding="utf-8") as f:
-                return json.load(f)
-        except Exception:
-            pass
-    return {}
-
-def _save_json_file(path: str, data: dict):
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False)
-    except Exception:
-        pass
-
-def save_abandoned_cart(user_id: str, phone: str, cart: list, user: Optional[dict]):
-    if not cart:
-        return
-    record = {
-        "cart": list(cart),
-        "user_id": str(user_id or ""),
-        "phone": str(phone or ""),
-        "user": user,
-        "updated_at": datetime.now().timestamp()
-    }
-    disk = _load_json_file(SAVED_CARTS_FILE)
-    db_rows = []
-    keys_to_save = set()
-    if user_id:
-        keys_to_save.add(f"uid:{normalize_phone(user_id) or user_id}")
-    if phone:
-        keys_to_save.add(f"ph:{normalize_phone(phone) or phone}")
-    user_phone = get_user_phone(user) if user else ""
-    if user_phone:
-        keys_to_save.add(f"ph:{normalize_phone(user_phone) or user_phone}")
-
-    for k in keys_to_save:
-        SAVED_CARTS[k] = record
-        disk[k] = record
-        db_rows.append({
-            "cart_key": k,
-            "user_id": str(user_id or ""),
-            "phone": str(phone or ""),
-            "cart": list(cart),
-            "updated_at": datetime.utcnow().isoformat()
-        })
-    _save_json_file(SAVED_CARTS_FILE, disk)
-    if db_rows:
-        sb_insert("ivr_abandoned_carts", db_rows, upsert=True, on_conflict="cart_key")
-
-def get_abandoned_cart(user_id: str = "", phone: str = "") -> Optional[dict]:
-    keys = []
-    if user_id:
-        keys.append(f"uid:{normalize_phone(user_id) or user_id}")
-    if phone:
-        keys.append(f"ph:{normalize_phone(phone) or phone}")
-    keys = list(dict.fromkeys(keys))
-
-    for k in keys:
-        rec = SAVED_CARTS.get(k)
-        if rec and rec.get("cart"):
-            return rec
-
-    disk = _load_json_file(SAVED_CARTS_FILE)
-    for k in keys:
-        rec = disk.get(k)
-        if rec and rec.get("cart"):
-            SAVED_CARTS[k] = rec
-            return rec
-
-    if keys:
-        rows = sb_get("ivr_abandoned_carts", {"cart_key": f"in.({','.join(keys)})"})
-        for r in rows:
-            if r.get("cart"):
-                uid = r.get("user_id", "")
-                ph = r.get("phone", "")
-                matched_user = find_any_user_by_phone(ph or uid)
-                rec = {
-                    "cart": r["cart"],
-                    "user_id": uid,
-                    "phone": ph,
-                    "user": matched_user,
-                    "updated_at": datetime.now().timestamp()
-                }
-                SAVED_CARTS[r["cart_key"]] = rec
-                return rec
-    return None
-
-def delete_abandoned_cart(user_id: str = "", phone: str = ""):
-    disk = _load_json_file(SAVED_CARTS_FILE)
-    keys_to_remove = set()
-    if user_id:
-        keys_to_remove.add(f"uid:{normalize_phone(user_id) or user_id}")
-    if phone:
-        keys_to_remove.add(f"ph:{normalize_phone(phone) or phone}")
-
-    for store in (SAVED_CARTS, disk):
-        for k in list(keys_to_remove):
-            rec = store.get(k)
-            if rec:
-                if rec.get("user_id"):
-                    keys_to_remove.add(f"uid:{normalize_phone(rec['user_id']) or rec['user_id']}")
-                if rec.get("phone"):
-                    keys_to_remove.add(f"ph:{normalize_phone(rec['phone']) or rec['phone']}")
-
-    for k in keys_to_remove:
-        SAVED_CARTS.pop(k, None)
-        disk.pop(k, None)
-    _save_json_file(SAVED_CARTS_FILE, disk)
-    if keys_to_remove:
-        sb_delete("ivr_abandoned_carts", {"cart_key": f"in.({','.join(keys_to_remove)})"})
-
-def save_pending_tzintuk(call_id: str, phone: str, return_type: str, session: dict):
-    record = {
-        "return_type": return_type,
-        "reg_data": dict(session.get("reg_data", {})),
-        "reg_return_to": session.get("reg_return_to", "MAIN_MENU"),
-        "user": session.get("user"),
-        "timestamp": datetime.now().timestamp()
-    }
-    disk = _load_json_file(PENDING_FILE)
-    if call_id:
-        PENDING_TZINTUK[f"cid:{call_id}"] = record
-        disk[f"cid:{call_id}"] = record
-    if phone:
-        PENDING_TZINTUK[f"ph:{phone}"] = record
-        disk[f"ph:{phone}"] = record
-    _save_json_file(PENDING_FILE, disk)
-
-def pop_pending_tzintuk(call_id: str, phone: str) -> Optional[dict]:
-    now = datetime.now().timestamp()
-    keys = []
-    if call_id:
-        keys.append(f"cid:{call_id}")
-    if phone:
-        keys.append(f"ph:{phone}")
-
-    found = None
-    for k in keys:
-        if k in PENDING_TZINTUK:
-            found = PENDING_TZINTUK.pop(k, None)
-            break
-
-    disk = _load_json_file(PENDING_FILE)
-    if not found:
-        for k in keys:
-            if k in disk:
-                found = disk.get(k)
-                break
-
-    for k in keys:
-        PENDING_TZINTUK.pop(k, None)
-        disk.pop(k, None)
-    _save_json_file(PENDING_FILE, disk)
-
-    if found and (now - found.get("timestamp", 0)) <= 600:
-        return found
-    return None
-
-# -------------------------------------------------------------------
-# 1. שמע, תמלול ופילטרים
-# -------------------------------------------------------------------
-def convert_audio_to_pcm_wav(input_path: str, output_path: str) -> bool:
-    try:
-        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
-        audio_filters = "highpass=f=200,lowpass=f=3400,afftdn,dynaudnorm"
-        cmd = [
-            ffmpeg_exe, "-y",
-            "-i", input_path,
-            "-af", audio_filters,
-            "-ar", "16000",
-            "-ac", "1",
-            "-f", "wav",
-            output_path
-        ]
-        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
-        return True
-    except Exception as e:
-        print(f"[FFmpeg ERROR]: {e}", flush=True)
-        return False
-
-def download_audio_bytes_from_yemot(my_rec_path: str, token: str = None) -> Optional[bytes]:
-    if not my_rec_path or not isinstance(my_rec_path, str):
-        return None
-
-    active_token = (token or YEMOT_TOKEN or "").strip()
-    raw_path = str(my_rec_path).strip()
-    clean_path = raw_path.replace("Digits-", "").replace("val_name-", "").strip()
-    if clean_path.startswith("ivr2:"):
-        clean_path = clean_path[5:]
-    clean_path = "/" + clean_path.lstrip('/')
-
-    possible_paths = [f"ivr2:{clean_path}", f"ivr2:{raw_path}", clean_path, clean_path.lstrip('/')]
-    for try_path in list(dict.fromkeys(possible_paths)):
-        encoded_path = urllib.parse.quote(try_path, safe=':/')
-        audio_url = f"https://www.call2all.co.il/ym/api/DownloadFile?token={active_token}&path={encoded_path}"
-        try:
-            r = requests.get(audio_url, timeout=12)
-            if r.status_code == 200 and len(r.content) >= 100 and not r.content.startswith(b'<') and not r.content.startswith(b'{'):
-                return r.content
-        except Exception:
-            pass
-    return None
-
-def transcribe_audio_file_from_yemot(my_rec_path: str, token: str = None) -> str:
-    audio_bytes = download_audio_bytes_from_yemot(my_rec_path, token)
-    if not audio_bytes:
-        return ""
-
-    temp_audio = f"downloaded_{os.getpid()}.file"
-    converted_wav = f"converted_{os.getpid()}.wav"
-    try:
-        with open(temp_audio, "wb") as f:
-            f.write(audio_bytes)
-        target_wav = converted_wav if convert_audio_to_pcm_wav(temp_audio, converted_wav) else temp_audio
-        recognizer = sr.Recognizer()
-        with sr.AudioFile(target_wav) as source:
-            audio_data = recognizer.record(source)
-            try:
-                text = recognizer.recognize_google(audio_data, language='he-IL')
-                return text.strip() if text else ""
-            except Exception:
-                return ""
-    except Exception:
-        return ""
-    finally:
-        for p in (temp_audio, converted_wav):
-            if os.path.exists(p):
-                try: os.remove(p)
-                except: pass
-
-# -------------------------------------------------------------------
-# 2. עזר, ניקוי, אימות קהילה, מאפיינים וטעינה מ-Supabase
-# -------------------------------------------------------------------
 def clean_input(val: str) -> str:
     if not val:
         return ""
-    val = str(val).strip()
-    val = val.replace("#", "")
+    val = str(val).strip().replace("#", "")
     if val.startswith("Digits-"):
         val = val.replace("Digits-", "")
     return val.strip()
@@ -522,800 +281,25 @@ def normalize_phone(val: Any) -> str:
         digits = "0" + digits[3:]
     return digits
 
-def parse_product_attributes(raw_opts: Any) -> List[dict]:
-    if not raw_opts:
-        return []
-    attributes = []
-    if isinstance(raw_opts, list):
-        for item in raw_opts:
-            if isinstance(item, dict):
-                attr_name = str(item.get("name") or item.get("label") or item.get("title") or "סוג").strip()
-                vals = item.get("values") or item.get("choices") or item.get("options") or []
-                options = [str(v).strip() for v in vals if str(v).strip()]
-            elif isinstance(item, list):
-                options = [str(v).strip() for v in item if str(v).strip()]
-                attr_name = "מידה" if options and all(o.replace(".", "", 1).isdigit() for o in options) else "סוג"
-            elif isinstance(item, str) and item.strip():
-                attributes.extend(parse_product_attributes(item))
-                continue
-            else:
-                continue
-
-            if not options:
-                continue
-            is_numeric = all(opt.isdigit() for opt in options)
-            attributes.append({
-                "name": attr_name,
-                "is_numeric": is_numeric,
-                "options": options,
-                "min_len": min(len(opt) for opt in options) if is_numeric else 1,
-                "max_len": max(len(opt) for opt in options) if is_numeric else 1
-            })
-        return attributes
-
-    if isinstance(raw_opts, str):
-        raw_parts = [p.strip() for p in raw_opts.replace(";", "|").split("|") if p.strip()]
-        for part in raw_parts:
-            if ":" in part:
-                attr_name, options_str = part.split(":", 1)
-                attr_name, options_str = attr_name.strip(), options_str.strip()
-            else:
-                options_str = part.strip()
-                attr_name = "מידה" if any(ch.isdigit() for ch in options_str) else "סוג"
-
-            options = []
-            if "-" in options_str and "," not in options_str:
-                sub = options_str.split("-")
-                if len(sub) == 2 and sub[0].strip().isdigit() and sub[1].strip().isdigit():
-                    start, end = int(sub[0].strip()), int(sub[1].strip())
-                    if start <= end and (end - start) <= 60:
-                        options = [str(n) for n in range(start, end + 1)]
-            if not options:
-                options = [opt.strip() for opt in options_str.split(",") if opt.strip()]
-            if not options:
-                continue
-            is_numeric = all(opt.isdigit() for opt in options)
-            attributes.append({
-                "name": attr_name,
-                "is_numeric": is_numeric,
-                "options": options,
-                "min_len": min(len(opt) for opt in options) if is_numeric else 1,
-                "max_len": max(len(opt) for opt in options) if is_numeric else 1
-            })
-    return attributes
-
-def get_user_phone(user: dict) -> str:
-    return str((user or {}).get("phone") or "").strip()
-
-def get_user_id(user: dict) -> str:
-    return get_user_phone(user)
-
-def get_user_name(user: dict) -> str:
-    return str((user or {}).get("first_name") or "").strip()
-
-def get_user_city(user: dict) -> str:
-    return str((user or {}).get("city") or "").strip()
-
-def get_user_address(user: dict) -> str:
-    return str((user or {}).get("address") or "").strip()
-
-def get_user_community(user: dict) -> str:
-    return normalize_code((user or {}).get("community_code") or "")
-
-def get_user_password(user: dict) -> str:
-    return str((user or {}).get("ivr_password") or "").strip()
-
-def is_user_personal_tzintuk(user: dict) -> bool:
-    return bool((user or {}).get("personal_tzintuk") is True)
-
-def find_community_record(code: str) -> Optional[dict]:
-    clean_c = normalize_code(code)
-    if not clean_c or clean_c in ["0", "000000"]:
-        return None
-    for raw_c, info in CACHE.get("community_codes", {}).items():
-        norm_c = normalize_code(raw_c)
-        if norm_c and (norm_c == clean_c or norm_c.zfill(6) == clean_c.zfill(6) or norm_c.lstrip("0") == clean_c.lstrip("0")):
-            return info
-    return None
-
-def validate_community_code(code: str) -> tuple[bool, str]:
-    clean_c = normalize_code(code)
-    if not clean_c or clean_c in ["0", "000000"]:
-        return False, "קוד ריק"
-    if not CACHE.get("community_codes"):
-        return False, "לא נטענו קודי קהילה מהמסד"
-
-    info = find_community_record(clean_c)
-    if not info:
-        return False, "הקוד אינו מוגדר בטבלת קודי קהילה"
-
-    label = info.get("name") or info.get("note") or f"קהילה {clean_c}"
-    return True, label
-
-def has_community_discount(user: Optional[dict]) -> bool:
-    if not user:
-        return False
-
-    u_code = normalize_code(get_user_community(user))
-    if u_code and u_code not in ["0", "000000"]:
-        valid, _ = validate_community_code(u_code)
-        if valid:
-            return True
-
-    prof_id = str(user.get("profile_id") or "").strip()
-    if prof_id and CACHE.get("community_codes"):
-        for raw_c, info in CACHE["community_codes"].items():
-            if prof_id in [str(info.get("claimed_by") or ""), str(info.get("issued_by") or "")]:
-                user["community_code"] = raw_c
-                return True
-    return False
-
-def get_product_price_for_user(product: dict, user: Optional[dict]) -> str:
-    regular_price = format_price(product.get("price") or "0")
-    comm_price = str(product.get("community_price") or "").strip()
-    if comm_price.endswith(".0"):
-        comm_price = comm_price[:-2]
-
-    user_has_discount = has_community_discount(user)
-    selected_price = regular_price
-
-    if user_has_discount:
-        u_code = normalize_code(get_user_community(user))
-        sku_str = str(product.get("sku") or "").strip()
-        sku_int = int(sku_str) if sku_str.isdigit() else sku_str
-
-        discs = CACHE.get("discounts", {})
-        candidates = [
-            (u_code, sku_str),
-            (u_code.lstrip("0"), sku_str),
-            (u_code, str(sku_int)),
-            (u_code.lstrip("0"), str(sku_int))
-        ]
-        special = None
-        for cand in candidates:
-            if cand in discs:
-                special = discs[cand]
-                break
-
-        if special is not None and float(special) > 0:
-            selected_price = format_price(special)
-        elif comm_price:
-            try:
-                if float(comm_price) > 0:
-                    selected_price = format_price(comm_price)
-            except ValueError:
-                pass
-
-    return selected_price
-
-def get_station_fee() -> float:
-    return float(CACHE.get("station_fee") or 12.0)
-
-def sync_user_in_cache(user_obj: dict):
-    norm_p = normalize_phone(get_user_phone(user_obj))
-    if norm_p:
-        CACHE["users"][norm_p] = user_obj
-
-def _build_website_user_obj(web_prof: dict, ivr_u: Optional[dict] = None) -> dict:
-    full_name = f"{web_prof.get('first_name') or ''} {web_prof.get('last_name') or ''}".strip()
-    return {
-        "source": "website",
-        "profile_id": web_prof.get("id"),
-        "phone": normalize_phone(web_prof.get("phone") or (ivr_u or {}).get("phone") or ""),
-        "first_name": full_name or (ivr_u or {}).get("first_name") or "",
-        "city": str(web_prof.get("city") or (ivr_u or {}).get("city") or "").strip(),
-        "address": str(web_prof.get("address") or (ivr_u or {}).get("address") or "").strip(),
-        "community_code": normalize_code(web_prof.get("community_code") or (ivr_u or {}).get("community_code") or ""),
-        "ivr_password": str((ivr_u or {}).get("ivr_password") or "").strip(),
-        "personal_tzintuk": bool((ivr_u or {}).get("personal_tzintuk") is True),
-        "is_active": True
-    }
-
-def find_any_user_by_phone(phone_val: str) -> Optional[dict]:
-    norm_p = normalize_phone(phone_val)
-    if not norm_p:
-        return None
-    ivr_u = CACHE.get("users", {}).get(norm_p)
-    web_prof = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
-    if web_prof:
-        return _build_website_user_obj(web_prof, ivr_u)
-    return ivr_u
-
-def _live_fetch_website_profile(norm_p: str) -> Optional[dict]:
-    if not norm_p:
-        return None
-    cached = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
-    if cached:
-        return cached
-    rows = sb_get("profiles", {"or": f"(phone.ilike.*{norm_p[-9:]}*,phone2.ilike.*{norm_p[-9:]}*)", "limit": "10"})
-    for p in rows:
-        if p.get("blocked") is True:
-            continue
-        if normalize_phone(p.get("phone")) == norm_p or normalize_phone(p.get("phone2")) == norm_p:
-            CACHE["website_profiles_by_phone"][norm_p] = p
-            return p
-    return None
-
-def _live_fetch_ivr_user(norm_p: str) -> Optional[dict]:
-    if not norm_p:
-        return None
-    cached = CACHE.get("users", {}).get(norm_p)
-    if cached:
-        return cached
-    rows = sb_get("ivr_users", {"phone": f"eq.{norm_p}", "is_active": "eq.true", "limit": "1"})
-    if rows:
-        u = rows[0]
-        u["source"] = "ivr"
-        CACHE["users"][norm_p] = u
-        return u
-    return None
-
-def resolve_caller_session(session: dict, phone: str):
-    if session.get("user") and session.get("orders_authenticated"):
-        return
-
-    norm_p = normalize_phone(phone)
-    if not norm_p or len(norm_p) < 9:
-        session["account_type"] = "none"
-        return
-
-    web_prof = _live_fetch_website_profile(norm_p)
-    ivr_u = _live_fetch_ivr_user(norm_p)
-
-    if web_prof:
-        session["user"] = _build_website_user_obj(web_prof, ivr_u)
-        session["orders_authenticated"] = True
-        session["is_website_user"] = True
-        session["account_type"] = "website"
-        session["pending_login_user"] = None
-        log_step(session.get("call_id", ""), phone, "AUTO_LOGIN", norm_p, f"מזוהה מאתר ({session['user']['first_name']}) -> נכנס אוטומטית")
-        return
-
-    if ivr_u:
-        session["pending_login_user"] = ivr_u
-        session["account_type"] = "ivr"
-        return
-
-    session["account_type"] = "none"
-
-def load_data_from_db():
-    if not SUPABASE_URL or not SUPABASE_KEY:
-        return
-    if CACHE.get("is_loading"):
-        return
-    CACHE["is_loading"] = True
-    try:
-        # בדיקת דמי ניהול מ-price_list
-        try:
-            p_rows = sb_get("price_list", {"limit": "50"})
-            fee_val = None
-            for pr in p_rows:
-                p_name = str(pr.get("name") or "").strip()
-                p_cat = str(pr.get("category") or "").strip().lower()
-                if any(w in p_name for w in ["ניהול", "תחנה", "נקודת מכירה"]) or p_cat in ["fee", "station_fee", "stations"]:
-                    val = pr.get("price")
-                    if val is not None and float(val) > 0:
-                        fee_val = float(val)
-                        break
-            if fee_val:
-                CACHE["station_fee"] = fee_val
-        except Exception:
-            pass
-
-        # בעלי חשבון באתר (profiles)
-        web_by_phone = {}
-        for p in sb_get("profiles"):
-            if p.get("blocked") is True:
-                continue
-            for col in ("phone", "phone2"):
-                ph = normalize_phone(p.get(col))
-                if ph:
-                    web_by_phone[ph] = p
-        CACHE["website_profiles_by_phone"] = web_by_phone
-
-        # בעלי חשבון טלפוני (ivr_users)
-        users_dict = {}
-        for u in sb_get("ivr_users"):
-            if u.get("is_active") is False:
-                continue
-            ph = normalize_phone(u.get("phone"))
-            if ph:
-                u["source"] = "ivr"
-                users_dict[ph] = u
-        CACHE["users"] = users_dict
-
-        # קודי קהילה
-        comm_dict = {}
-        for cc in sb_get("community_codes"):
-            code_val = normalize_code(cc.get("code"))
-            if code_val:
-                comm_dict[code_val] = {
-                    "code": str(cc.get("code") or "").strip(),
-                    "name": str(cc.get("community_name") or "").strip(),
-                    "note": str(cc.get("note") or "").strip(),
-                    "issued_by": str(cc.get("issued_by") or "").strip(),
-                    "claimed_by": str(cc.get("claimed_by") or "").strip()
-                }
-        CACHE["community_codes"] = comm_dict
-
-        # הנחות מיוחדות (discounts)
-        disc_dict = {}
-        for d in sb_get("discounts"):
-            c_code = normalize_code(d.get("code"))
-            p_sku = str(d.get("product_sku") or "").strip()
-            sp = d.get("special_price")
-            if c_code and p_sku and sp is not None:
-                disc_dict[(c_code, p_sku)] = sp
-                disc_dict[(c_code.lstrip("0"), p_sku)] = sp
-        CACHE["discounts"] = disc_dict
-
-        # קטגוריות
-        cats_raw = sb_get("categories", {"order": "sort_order.asc"})
-        cats = []
-        for c in cats_raw:
-            c_key = str(c.get("key") or "").strip()
-            c_name = str(c.get("name") or "").strip()
-            if c_name:
-                cats.append({"category_id": c_key, "category_name": c_name, "sort_order": c.get("sort_order") or 0})
-        CACHE["categories"] = cats
-
-        # ערים
-        cities_raw = sb_get("cities", {"order": "sort_order.asc"})
-        CACHE["cities"] = [{"city_name": str(ct.get("name") or "").strip()} for ct in cities_raw if str(ct.get("name") or "").strip()]
-
-        # מוצרים
-        prods = []
-        cat_keys_with_products = set()
-        for p in sb_get("products", {"order": "sku.asc"}):
-            p_sku = str(p.get("sku") or "").strip()
-            p_name = str(p.get("name") or "").strip()
-            p_price = str(p.get("price") or "0").strip()
-            p_comm = "" if p.get("community_price") is None else str(p.get("community_price")).strip()
-            raw_details = str(p.get("details") or "").strip()
-            p_notes = "" if raw_details in ["-", "—", ""] else raw_details
-            p_cat_key = str(p.get("category") or "").strip()
-
-            parsed_attrs = parse_product_attributes(p.get("options"))
-            if p_name:
-                if p_cat_key:
-                    cat_keys_with_products.add(p_cat_key.lower())
-                prods.append({
-                    "sku": p_sku,
-                    "name": p_name,
-                    "price": p_price,
-                    "community_price": p_comm,
-                    "notes": p_notes,
-                    "category_key": p_cat_key,
-                    "category_name": p_cat_key,
-                    "is_out_of_stock": False,
-                    "stock_qty": None,
-                    "attributes": parsed_attrs
-                })
-        CACHE["products"] = prods
-
-        if HIDE_EMPTY_CATEGORIES:
-            CACHE["categories"] = [c for c in cats if c["category_id"].lower() in cat_keys_with_products]
-
-        # מכירה פעילה
-        sales_rows = sb_get("sales", {"order": "created_at.desc"})
-        active_sale = next((s for s in sales_rows if not s.get("is_locked")), None) or (sales_rows[0] if sales_rows else None)
-        CACHE["active_sale"] = active_sale
-        CACHE["active_sale_id"] = active_sale.get("id") if active_sale else None
-
-        # הזמנות
-        txs = []
-        for t in sb_get("orders", {"order": "created_at.desc"}):
-            txs.append({
-                "transaction_id": str(t.get("id") or ""),
-                "timestamp": str(t.get("created_at") or ""),
-                "buyer_id": str(t.get("buyer_id") or ""),
-                "phone": str(t.get("phone") or ""),
-                "user_name": str(t.get("buyer_name") or ""),
-                "items": t.get("items") or [],
-                "items_detail": str(t.get("items_desc") or ""),
-                "total_amount": str(t.get("total") or "0"),
-                "status": str(t.get("status") or ""),
-                "method": str(t.get("method") or "")
-            })
-        CACHE["transactions"] = txs
-        CACHE["last_loaded"] = time.time()
-        print(f"[CACHE READY] חשבונות טלפון:{len(users_dict)} | אתר:{len(web_by_phone)} | מוצרים:{len(prods)} | דמי ניהול:{CACHE['station_fee']}", flush=True)
-    except Exception as e:
-        print(f"[Supabase ERROR] {e}", flush=True)
-    finally:
-        CACHE["is_loading"] = False
-
-@app.on_event("startup")
-async def startup_event():
-    load_data_from_db()
-
-@app.get("/refresh-cache")
-async def refresh_cache():
-    load_data_from_db()
-    return {
-        "status": "success",
-        "source": "supabase",
-        "station_fee": CACHE["station_fee"],
-        "ivr_users_count": len(CACHE["users"]),
-        "website_profiles_count": len(CACHE["website_profiles_by_phone"]),
-        "community_codes_count": len(CACHE["community_codes"]),
-        "categories_count": len(CACHE["categories"]),
-        "products_count": len(CACHE["products"]),
-        "cities_count": len(CACHE["cities"]),
-        "transactions_count": len(CACHE["transactions"])
-    }
-
-def log_general_event(call_id: str, phone: str, event_type: str, details: str):
-    sb_insert("ivr_logs", {
-        "call_id": str(call_id),
-        "phone": str(phone),
-        "event_type": event_type,
-        "details": details
-    })
-
-def _find_matching_website_profile(phone: str) -> Optional[dict]:
-    norm_p = normalize_phone(phone)
-    if not norm_p:
-        return None
-    return _live_fetch_website_profile(norm_p)
-
-def save_new_user_to_db(user_data: dict):
-    phone = normalize_phone(user_data.get("phone") or "")
-    matched_profile = _find_matching_website_profile(phone)
-    profile_id = matched_profile.get("id") if matched_profile else None
-    tz_bool = bool(user_data.get("personal_tzintuk") in [True, "TRUE", "true", "1"])
-
-    row = {
-        "phone": phone,
-        "first_name": str(user_data.get("first_name") or "").strip(),
-        "city": str(user_data.get("city") or "").strip(),
-        "address": str(user_data.get("address") or "").strip(),
-        "community_code": str(user_data.get("community_code") or "").strip(),
-        "ivr_password": str(user_data.get("ivr_password") or "").strip(),
-        "personal_tzintuk": tz_bool,
-        "profile_id": profile_id,
-        "linked_at": datetime.utcnow().isoformat() if profile_id else None,
-        "is_active": True,
-        "updated_at": datetime.utcnow().isoformat()
-    }
-    res = sb_insert("ivr_users", row, upsert=True, on_conflict="phone")
-    if res and isinstance(res, list) and res:
-        saved = res[0]
-        saved["source"] = "ivr"
-        user_data.update(saved)
-        sync_user_in_cache(saved)
-    else:
-        user_data["profile_id"] = profile_id
-        sync_user_in_cache(user_data)
-
-def update_user_in_db(user_data: dict):
-    phone = normalize_phone(get_user_phone(user_data))
-    if not phone:
-        return
-
-    if user_data.get("source") == "website" and user_data.get("profile_id"):
-        prof_id = user_data["profile_id"]
-        comm_code = get_user_community(user_data) or None
-        _, comm_label = validate_community_code(comm_code) if comm_code else (False, "")
-        sb_patch("profiles", {"id": f"eq.{prof_id}"}, {
-            "first_name": get_user_name(user_data),
-            "city": get_user_city(user_data),
-            "address": get_user_address(user_data),
-            "community_code": comm_code,
-            "community_name": comm_label if comm_code else None
-        })
-        if is_user_personal_tzintuk(user_data) or get_user_password(user_data) or phone in CACHE["users"]:
-            sb_insert("ivr_users", {
-                "phone": phone,
-                "first_name": get_user_name(user_data),
-                "city": get_user_city(user_data),
-                "address": get_user_address(user_data),
-                "community_code": get_user_community(user_data),
-                "ivr_password": get_user_password(user_data) or f"{random.randint(100000, 999999)}",
-                "personal_tzintuk": is_user_personal_tzintuk(user_data),
-                "profile_id": prof_id,
-                "linked_at": datetime.utcnow().isoformat(),
-                "is_active": True,
-                "updated_at": datetime.utcnow().isoformat()
-            }, upsert=True, on_conflict="phone")
-        return
-
-    matched = _find_matching_website_profile(phone)
-    profile_id = user_data.get("profile_id") or (matched.get("id") if matched else None)
-    patch_data = {
-        "first_name": get_user_name(user_data),
-        "city": get_user_city(user_data),
-        "address": get_user_address(user_data),
-        "community_code": get_user_community(user_data),
-        "ivr_password": get_user_password(user_data),
-        "personal_tzintuk": is_user_personal_tzintuk(user_data),
-        "profile_id": profile_id,
-        "updated_at": datetime.utcnow().isoformat()
-    }
-    sb_patch("ivr_users", {"phone": f"eq.{phone}"}, patch_data)
-
-def log_transaction_to_db(session_data: dict, is_successful: bool = True):
-    user = session_data.get("user") or {}
-    cart = session_data.get("cart", [])
-    fee = get_station_fee()
-    total_sum = session_data.get("total_sum_with_fee", sum(item['total'] for item in cart) + fee)
-    phone = get_user_phone(user) or normalize_phone(session_data.get("phone", ""))
-
-    buyer_id = user.get("profile_id")
-    if not buyer_id:
-        matched = _find_matching_website_profile(phone)
-        buyer_id = matched.get("id") if matched else None
-
-    buyer_name = get_user_name(user) or "מאזין"
-    city = get_user_city(user)
-    addr = get_user_address(user)
-    
-    station = f"{city} - {addr}".strip(" -")
-    if not station:
-        act_sale = CACHE.get("active_sale") or {}
-        station = act_sale.get("region") or act_sale.get("name") or "חלוקה מרכזית"
-
-    order_items = []
-    desc_parts = []
-    for item in cart:
-        sku_raw = str(item.get("sku") or "").strip()
-        sku_val = int(sku_raw) if sku_raw.isdigit() else sku_raw
-        qty = int(item.get("qty") or 1)
-        unit_p = round(float(item.get("total") or 0) / qty, 2) if qty > 0 else 0
-        if float(unit_p).is_integer():
-            unit_p = int(unit_p)
-        obj = {"sku": sku_val, "name": item["name"], "qty": qty, "price": unit_p}
-        if item.get("opts"):
-            obj["opts"] = item["opts"]
-        order_items.append(obj)
-        desc_parts.append(f"{item['name']} x{qty}")
-
-    desc_parts.append("דמי ניהול נקודת מכירה")
-
-    order_id = session_data.get("active_order_id")
-    if not order_id:
-        order_id = f"IVR{int(time.time() * 1000)}{random.randint(10, 99)}"
-        session_data["active_order_id"] = order_id
-
-    order_row = {
-        "id": order_id,
-        "buyer_id": buyer_id,
-        "buyer_name": buyer_name,
-        "phone": phone,
-        "station": station,
-        "items": order_items,
-        "items_desc": ", ".join(desc_parts),
-        "total": total_sum,
-        "method": "אשראי - טלפוני",
-        "sale_id": CACHE.get("active_sale_id"),
-        "status": "נקלטה במערכת" if is_successful else "ממתין לתשלום",
-        "transaction_id": str(session_data.get("call_id") or "")
-    }
-    sb_insert("orders", order_row, upsert=True, on_conflict="id")
-
-    CACHE["transactions"].insert(0, {
-        "transaction_id": order_row["id"],
-        "timestamp": datetime.utcnow().isoformat(),
-        "buyer_id": str(order_row["buyer_id"] or ""),
-        "phone": order_row["phone"],
-        "user_name": order_row["buyer_name"],
-        "items": order_row["items"],
-        "items_detail": order_row["items_desc"],
-        "total_amount": str(order_row["total"]),
-        "status": order_row["status"],
-        "method": order_row["method"]
-    })
-
 # -------------------------------------------------------------------
-# 3. API לחיבור "יש לי חשבון בטלפון" מתוך האתר
+# שמע: פונקציית הקלטה עם גיבוי TTS מובנה
 # -------------------------------------------------------------------
-@app.post("/api/ivr-account/verify")
-async def api_verify_ivr_account(payload: dict = Body(...)):
-    phone = normalize_phone(payload.get("phone") or "")
-    password = str(payload.get("password") or "").strip()
-    if not phone or not password:
-        return JSONResponse({"ok": False, "error": "יש להזין טלפון וסיסמה"}, status_code=400)
-
-    rows = sb_get("ivr_users", {"phone": f"eq.{phone}", "is_active": "eq.true"})
-    user = next((r for r in rows if str(r.get("ivr_password") or "") == password), None)
-    if not user:
-        return JSONResponse({"ok": False, "error": "טלפון או סיסמה שגויים"}, status_code=401)
-
-    return {
-        "ok": True,
-        "already_linked": bool(user.get("profile_id")),
-        "user": {
-            "phone": user.get("phone"),
-            "first_name": user.get("first_name") or "",
-            "city": user.get("city") or "",
-            "address": user.get("address") or "",
-            "community_code": user.get("community_code") or ""
-        }
-    }
-
-@app.post("/api/ivr-account/link")
-async def api_link_ivr_account(payload: dict = Body(...)):
-    phone = normalize_phone(payload.get("phone") or "")
-    password = str(payload.get("password") or "").strip()
-    profile_id = str(payload.get("profile_id") or "").strip()
-    if not phone or not password or not profile_id:
-        return JSONResponse({"ok": False, "error": "חסרים פרטים לחיבור"}, status_code=400)
-
-    rows = sb_get("ivr_users", {"phone": f"eq.{phone}", "is_active": "eq.true"})
-    user = next((r for r in rows if str(r.get("ivr_password") or "") == password), None)
-    if not user:
-        return JSONResponse({"ok": False, "error": "טלפון או סיסמה שגויים"}, status_code=401)
-
-    sb_patch("ivr_users", {"id": f"eq.{user['id']}"}, {
-        "profile_id": profile_id,
-        "linked_at": datetime.utcnow().isoformat(),
-        "updated_at": datetime.utcnow().isoformat()
-    })
-    sb_patch("orders", {"phone": f"eq.{phone}", "buyer_id": "is.null"}, {"buyer_id": profile_id})
-    load_data_from_db()
-    return {"ok": True, "profile_id": profile_id}
-
-# -------------------------------------------------------------------
-# 4. צינתוק אישי (/C -> /D) + OTP + גבאי
-# -------------------------------------------------------------------
-def update_yemot_tzintuk_extensions(list_name: str, base_url: str):
-    if not YEMOT_TOKEN or not list_name:
-        return False
-    return_api_url = f"{base_url.rstrip('/')}/tzintuk-done"
-    try:
-        requests.post(
-            "https://www.call2all.co.il/ym/api/UpdateExtension",
-            data={"token": YEMOT_TOKEN, "path": "ivr2:/D", "type": "api", "api_link": return_api_url},
-            timeout=5
-        )
-    except Exception:
-        pass
-
-    for target_path in ["ivr2:/C", "ivr2:C"]:
-        try:
-            res_c = requests.post(
-                "https://www.call2all.co.il/ym/api/UpdateExtension",
-                data={"token": YEMOT_TOKEN, "path": target_path, "type": "tzintuk", "list_tzintuk": list_name, "tzintuk_end": "/D"},
-                timeout=5
-            )
-            if '"OK"' in res_c.text or '"responseStatus":"OK"' in res_c.text:
-                return True
-        except Exception:
-            pass
-    return False
-
-def redirect_to_tzintuk_c(session: dict, call_id: str, phone: str, return_type: str, request: Request) -> Response:
-    user = session.get("user")
-    tzintuk_list_name = normalize_phone(phone or session.get("reg_data", {}).get("phone", "") or (get_user_phone(user) if user else ""))
-    if return_type == "REG":
-        session["reg_data"]["tzintuk_list"] = tzintuk_list_name
-        session["step"] = "REG_RETURN_FROM_TZINTUK"
-    elif return_type == "UPD":
-        session["step"] = "UPD_RETURN_FROM_TZINTUK"
-    else:
-        session["step"] = "GABAI_RETURN_FROM_TZINTUK"
-
-    base_url = get_public_base_url(request)
-    update_yemot_tzintuk_extensions(tzintuk_list_name, base_url)
-    save_pending_tzintuk(call_id, phone, return_type, session)
-    log_step(call_id, phone, session["step"], "", f"מעבר לשלוחה /C (רשימה: {tzintuk_list_name})")
-    
-    # 008 מאושרת ברשימת הקבצים המוקלטים
-    return Response(content=f"id_list_message={audio_or_tts('008', 'הינכם מועברים לרישום לקבלת שיחות אימות והודעות מהמערכת בעת הצורך')}&go_to_folder=/C", media_type="text/plain; charset=utf-8")
-
-def send_personal_tzintuk_by_list(target_phone: str):
-    if not target_phone or not YEMOT_TOKEN:
-        return False
-    clean_p = normalize_phone(target_phone)
-    params = {"token": YEMOT_TOKEN, "phones": f"tzl:{clean_p}", "TzintukTimeOut": "16"}
-    if OTP_CALLER_ID:
-        params["callerId"] = OTP_CALLER_ID
-    try:
-        requests.get("https://www.call2all.co.il/ym/api/RunTzintuk", params=params, timeout=8)
-        return True
-    except Exception:
-        return False
-
-@app.api_route("/send-personal-tzintuk", methods=["GET", "POST"])
-async def trigger_personal_tzintuk(phone: str, background_tasks: BackgroundTasks):
-    clean_phone = normalize_phone(clean_input(phone))
-    background_tasks.add_task(send_personal_tzintuk_by_list, clean_phone)
-    return {"status": "queued", "list": f"tzl:{clean_phone}"}
-
-def send_otp_tzintuk_call(target_phone: str, otp_code: str):
-    if not target_phone or not OTP_YEMOT_TOKEN:
-        return
-    digits_spaced = " ".join(list(otp_code))
-    tts_msg = f"שלום, קוד האימות שלך לאיפוס הסיסמא הוא: {digits_spaced}."
-    OTP_PENDING[target_phone] = otp_code
-
-    params = {"token": OTP_YEMOT_TOKEN, "phones": target_phone, "ttsMessage": tts_msg, "repeatFile": "3", "ttsRate": "-2"}
-    if OTP_CALLER_ID:
-        params["callerId"] = OTP_CALLER_ID
-    try:
-        requests.get("https://www.call2all.co.il/ym/api/SendTTS", params=params, timeout=8)
-    except Exception:
-        pass
-
-@app.api_route("/otp-play", methods=["GET", "POST"])
-async def otp_play_endpoint(request: Request):
-    params = dict(request.query_params)
-    phone = params.get("ApiPhone", "").strip()
-    code = params.get("code") or OTP_PENDING.get(phone, "")
-    if not code:
-        return Response(content="go_to_folder=hangup", media_type="text/plain; charset=utf-8")
-    digits_spaced = " ".join(list(code))
-    msg = f"קוד האימות שלך הוא {digits_spaced}. " * 3
-    return Response(content=f"id_list_message=t-{clean_tts(msg)}&go_to_folder=hangup", media_type="text/plain; charset=utf-8")
-
-def process_gabai_message(rec_path: str, caller_phone: str, user: Optional[dict], token: str):
-    audio_bytes = download_audio_bytes_from_yemot(rec_path, token)
-    transcription = transcribe_audio_file_from_yemot(rec_path, token) if audio_bytes else ""
-    sender_name = get_user_name(user) if user else "מאזין לא רשום"
-    sender_phone = get_user_phone(user) if user else caller_phone
-    tzintuk_status = "רשום לקבלת צינתוק אישי" if (user and is_user_personal_tzintuk(user)) else "אינו רשום לצינתוק אישי"
-    ts = datetime.now().strftime("%d/%m/%Y %H:%M:%S")
-    transcription_display = transcription if transcription else "לא זוהה מלל בהקלטה. קובץ השמע המקורי מצורף להודעה זו."
-
-    prof_id = (user or {}).get("profile_id")
-    if not prof_id:
-        matched = _find_matching_website_profile(sender_phone or caller_phone)
-        prof_id = matched.get("id") if matched else None
-
-    msg_id = f"msg_ivr_{int(time.time() * 1000)}"
-    sb_insert("messages", {
-        "id": msg_id,
-        "sender_id": prof_id or None,
-        "sender_email": sender_phone or caller_phone,
-        "sender_name": f"{sender_name} ({sender_phone or caller_phone}) [טלפוני]",
-        "subject": "הודעה קולית מהטלפון להנהלה",
-        "content": f"{transcription_display}\n\n[נתיב הקלטה בימות: {rec_path}]",
-        "msg_date": datetime.now().strftime("%d.%m.%Y"),
-        "status": "ממתין למענה",
-        "reply": None,
-        "user_read": True,
-        "admin_read": False,
-        "thread": []
-    })
-
-    if SMTP_USER and SMTP_PASS and GABAI_EMAIL:
-        plain_text = (
-            f"שלום רב,\n\nהתקבלה הודעה קולית חדשה עבור הנהלת המערכת.\n\n"
-            f"שם הפונה: {sender_name}\nטלפון: {sender_phone}\n"
-            f"מועד ההודעה: {ts}\nסטטוס צינתוק אישי: {tzintuk_status}\n"
-            f"נתיב בימות: שלוחה 5 ({rec_path})\n\nתמלול ההודעה:\n{transcription_display}\n"
-        )
-        try:
-            msg = EmailMessage()
-            msg["Subject"] = f"הודעה קולית לניהול המערכת מאת {sender_name} ({sender_phone})"
-            msg["From"] = SMTP_USER
-            msg["To"] = GABAI_EMAIL
-            msg.set_content(plain_text)
-            if audio_bytes:
-                filename = os.path.basename(rec_path) or "voice_message.wav"
-                msg.add_attachment(audio_bytes, maintype="audio", subtype="wav", filename=filename)
-            with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as server:
-                server.starttls()
-                server.login(SMTP_USER, SMTP_PASS)
-                server.send_message(msg)
-        except Exception as e:
-            print(f"[Gabai Email ERROR] {e}", flush=True)
-
-# -------------------------------------------------------------------
-# 5. פונקציות מענה והשמעת קבצי מערכת מול TTS בלבד
-# -------------------------------------------------------------------
-def audio_file(file_num: str) -> str:
-    return f"f-/{AUDIO_FOLDER}/{file_num}"
-
-def audio_or_tts(file_num: str, fallback_text: str = "") -> str:
-    """משמיע קובץ הקלטה אך ורק אם הוא מופיע ברשימה המאושרת, ואחרת מקריא TTS בלבד"""
-    clean_txt = clean_tts(fallback_text)
-    if USE_AUDIO_FILES and file_num in AVAILABLE_AUDIO_FILES:
-        return audio_file(file_num)
-    return f"t-{clean_txt}" if clean_txt else ""
-
 def sound_seq(*items: str) -> str:
     return ".".join([x for x in items if x])
+
+def audio_or_tts(file_num: str, fallback_text: str = "") -> str:
+    """
+    אם הקובץ ברשימה המאושרת, משמיע f-/הודעות מערכת/XXX
+    ובמקביל מצרף .t-טקסט כגיבוי — כדי שאם הקובץ לא זוהה בימות המשיח,
+    המרכזייה לא תדלג בשקט ישר לביפ אלא תקריא את ההודעה!
+    """
+    clean_txt = clean_tts(fallback_text)
+    if USE_AUDIO_FILES and file_num in AVAILABLE_AUDIO_FILES:
+        # שרשור f- ביחד עם t- גיבוי
+        if clean_txt:
+            return f"f-/{AUDIO_FOLDER}/{file_num}.t-{clean_txt}"
+        return f"f-/{AUDIO_FOLDER}/{file_num}"
+    return f"t-{clean_txt}" if clean_txt else ""
 
 def yemot_num(val) -> str:
     s = format_price(val)
@@ -1382,19 +366,506 @@ def yemot_msg(text: str, file_num: str = "", prefix_chain: str = "", extra_param
     suffix = f"&{extra_params}" if extra_params else ""
     return Response(content=f"id_list_message={sound_str}&rate=3&tts_rate=3{suffix}", media_type="text/plain; charset=utf-8")
 
-def yemot_msg_chain(sound_chain: str, extra_params: str = "") -> Response:
-    suffix = f"&{extra_params}" if extra_params else ""
-    return Response(content=f"id_list_message={sound_chain}&rate=3&tts_rate=3{suffix}", media_type="text/plain; charset=utf-8")
+# -------------------------------------------------------------------
+# ניהול סלי קניות ונתונים מ-Supabase
+# -------------------------------------------------------------------
+def _load_json_file(path: str) -> dict:
+    if os.path.exists(path):
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except Exception:
+            pass
+    return {}
+
+def _save_json_file(path: str, data: dict):
+    try:
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False)
+    except Exception:
+        pass
+
+def save_abandoned_cart(user_id: str, phone: str, cart: list, user: Optional[dict]):
+    if not cart:
+        return
+    record = {
+        "cart": list(cart),
+        "user_id": str(user_id or ""),
+        "phone": str(phone or ""),
+        "user": user,
+        "updated_at": datetime.now().timestamp()
+    }
+    disk = _load_json_file(SAVED_CARTS_FILE)
+    keys_to_save = set()
+    if user_id:
+        keys_to_save.add(f"uid:{normalize_phone(user_id) or user_id}")
+    if phone:
+        keys_to_save.add(f"ph:{normalize_phone(phone) or phone}")
+    for k in keys_to_save:
+        SAVED_CARTS[k] = record
+        disk[k] = record
+    _save_json_file(SAVED_CARTS_FILE, disk)
+
+def get_abandoned_cart(user_id: str = "", phone: str = "") -> Optional[dict]:
+    keys = []
+    if user_id:
+        keys.append(f"uid:{normalize_phone(user_id) or user_id}")
+    if phone:
+        keys.append(f"ph:{normalize_phone(phone) or phone}")
+    for k in keys:
+        rec = SAVED_CARTS.get(k)
+        if rec and rec.get("cart"):
+            return rec
+    disk = _load_json_file(SAVED_CARTS_FILE)
+    for k in keys:
+        rec = disk.get(k)
+        if rec and rec.get("cart"):
+            SAVED_CARTS[k] = rec
+            return rec
+    return None
+
+def delete_abandoned_cart(user_id: str = "", phone: str = ""):
+    disk = _load_json_file(SAVED_CARTS_FILE)
+    keys_to_remove = set()
+    if user_id:
+        keys_to_remove.add(f"uid:{normalize_phone(user_id) or user_id}")
+    if phone:
+        keys_to_remove.add(f"ph:{normalize_phone(phone) or phone}")
+    for k in keys_to_remove:
+        SAVED_CARTS.pop(k, None)
+        disk.pop(k, None)
+    _save_json_file(SAVED_CARTS_FILE, disk)
+
+def save_pending_tzintuk(call_id: str, phone: str, return_type: str, session: dict):
+    record = {
+        "return_type": return_type,
+        "reg_data": dict(session.get("reg_data", {})),
+        "reg_return_to": session.get("reg_return_to", "MAIN_MENU"),
+        "user": session.get("user"),
+        "timestamp": datetime.now().timestamp()
+    }
+    disk = _load_json_file(PENDING_FILE)
+    if call_id:
+        PENDING_TZINTUK[f"cid:{call_id}"] = record
+        disk[f"cid:{call_id}"] = record
+    if phone:
+        PENDING_TZINTUK[f"ph:{phone}"] = record
+        disk[f"ph:{phone}"] = record
+    _save_json_file(PENDING_FILE, disk)
+
+def pop_pending_tzintuk(call_id: str, phone: str) -> Optional[dict]:
+    now = datetime.now().timestamp()
+    keys = []
+    if call_id:
+        keys.append(f"cid:{call_id}")
+    if phone:
+        keys.append(f"ph:{phone}")
+    found = None
+    for k in keys:
+        if k in PENDING_TZINTUK:
+            found = PENDING_TZINTUK.pop(k, None)
+            break
+    disk = _load_json_file(PENDING_FILE)
+    if not found:
+        for k in keys:
+            if k in disk:
+                found = disk.get(k)
+                break
+    for k in keys:
+        PENDING_TZINTUK.pop(k, None)
+        disk.pop(k, None)
+    _save_json_file(PENDING_FILE, disk)
+    if found and (now - found.get("timestamp", 0)) <= 600:
+        return found
+    return None
+
+def convert_audio_to_pcm_wav(input_path: str, output_path: str) -> bool:
+    try:
+        ffmpeg_exe = imageio_ffmpeg.get_ffmpeg_exe()
+        cmd = [ffmpeg_exe, "-y", "-i", input_path, "-af", "highpass=f=200,lowpass=f=3400,afftdn,dynaudnorm", "-ar", "16000", "-ac", "1", "-f", "wav", output_path]
+        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True)
+        return True
+    except Exception:
+        return False
+
+def download_audio_bytes_from_yemot(my_rec_path: str, token: str = None) -> Optional[bytes]:
+    if not my_rec_path or not isinstance(my_rec_path, str):
+        return None
+    active_token = (token or YEMOT_TOKEN or "").strip()
+    raw_path = str(my_rec_path).strip().replace("Digits-", "").replace("val_name-", "").strip()
+    if raw_path.startswith("ivr2:"):
+        raw_path = raw_path[5:]
+    clean_path = "/" + raw_path.lstrip('/')
+    for try_path in [f"ivr2:{clean_path}", clean_path]:
+        try:
+            r = requests.get(f"https://www.call2all.co.il/ym/api/DownloadFile?token={active_token}&path={urllib.parse.quote(try_path, safe=':/')}", timeout=10)
+            if r.status_code == 200 and len(r.content) >= 100 and not r.content.startswith(b'<'):
+                return r.content
+        except Exception:
+            pass
+    return None
+
+def transcribe_audio_file_from_yemot(my_rec_path: str, token: str = None) -> str:
+    audio_bytes = download_audio_bytes_from_yemot(my_rec_path, token)
+    if not audio_bytes:
+        return ""
+    temp_audio = f"downloaded_{os.getpid()}.file"
+    converted_wav = f"converted_{os.getpid()}.wav"
+    try:
+        with open(temp_audio, "wb") as f:
+            f.write(audio_bytes)
+        target_wav = converted_wav if convert_audio_to_pcm_wav(temp_audio, converted_wav) else temp_audio
+        recognizer = sr.Recognizer()
+        with sr.AudioFile(target_wav) as source:
+            audio_data = recognizer.record(source)
+            text = recognizer.recognize_google(audio_data, language='he-IL')
+            return text.strip() if text else ""
+    except Exception:
+        return ""
+    finally:
+        for p in (temp_audio, converted_wav):
+            if os.path.exists(p):
+                try: os.remove(p)
+                except: pass
+
+def parse_product_attributes(raw_opts: Any) -> List[dict]:
+    if not raw_opts:
+        return []
+    attributes = []
+    if isinstance(raw_opts, list):
+        for item in raw_opts:
+            if isinstance(item, dict):
+                attr_name = str(item.get("name") or item.get("label") or "סוג").strip()
+                vals = item.get("values") or item.get("choices") or []
+                options = [str(v).strip() for v in vals if str(v).strip()]
+            elif isinstance(item, list):
+                options = [str(v).strip() for v in item if str(v).strip()]
+                attr_name = "מידה" if options and all(o.replace(".", "", 1).isdigit() for o in options) else "סוג"
+            else:
+                continue
+            if options:
+                is_numeric = all(opt.isdigit() for opt in options)
+                attributes.append({
+                    "name": attr_name, "is_numeric": is_numeric, "options": options,
+                    "min_len": min(len(opt) for opt in options) if is_numeric else 1,
+                    "max_len": max(len(opt) for opt in options) if is_numeric else 1
+                })
+    return attributes
+
+def get_user_phone(user: dict) -> str:
+    return str((user or {}).get("phone") or "").strip()
+
+def get_user_name(user: dict) -> str:
+    return str((user or {}).get("first_name") or "").strip()
+
+def get_user_city(user: dict) -> str:
+    return str((user or {}).get("city") or "").strip()
+
+def get_user_address(user: dict) -> str:
+    return str((user or {}).get("address") or "").strip()
+
+def get_user_community(user: dict) -> str:
+    return normalize_code((user or {}).get("community_code") or "")
+
+def get_user_password(user: dict) -> str:
+    return str((user or {}).get("ivr_password") or "").strip()
+
+def is_user_personal_tzintuk(user: dict) -> bool:
+    return bool((user or {}).get("personal_tzintuk") is True)
+
+def validate_community_code(code: str) -> tuple[bool, str]:
+    clean_c = normalize_code(code)
+    if not clean_c:
+        return False, "קוד ריק"
+    for raw_c, info in CACHE.get("community_codes", {}).items():
+        norm_c = normalize_code(raw_c)
+        if norm_c and (norm_c == clean_c or norm_c.lstrip("0") == clean_c.lstrip("0")):
+            return True, info.get("name") or info.get("note") or f"קהילה {clean_c}"
+    return False, "לא נמצא קוד"
+
+def has_community_discount(user: Optional[dict]) -> bool:
+    if not user:
+        return False
+    u_code = normalize_code(get_user_community(user))
+    if u_code:
+        valid, _ = validate_community_code(u_code)
+        if valid:
+            return True
+    return False
+
+def get_product_price_for_user(product: dict, user: Optional[dict]) -> str:
+    regular_price = format_price(product.get("price") or "0")
+    comm_price = str(product.get("community_price") or "").strip()
+    if comm_price.endswith(".0"):
+        comm_price = comm_price[:-2]
+    if has_community_discount(user):
+        u_code = normalize_code(get_user_community(user))
+        sku_str = str(product.get("sku") or "").strip()
+        for cand in [(u_code, sku_str), (u_code.lstrip("0"), sku_str)]:
+            if cand in CACHE.get("discounts", {}):
+                sp = CACHE["discounts"][cand]
+                if sp and float(sp) > 0:
+                    return format_price(sp)
+        if comm_price:
+            try:
+                if float(comm_price) > 0:
+                    return format_price(comm_price)
+            except ValueError:
+                pass
+    return regular_price
+
+def get_station_fee() -> float:
+    return float(CACHE.get("station_fee") or 12.0)
+
+def sync_user_in_cache(user_obj: dict):
+    norm_p = normalize_phone(get_user_phone(user_obj))
+    if norm_p:
+        CACHE["users"][norm_p] = user_obj
+
+def find_any_user_by_phone(phone_val: str) -> Optional[dict]:
+    norm_p = normalize_phone(phone_val)
+    if not norm_p:
+        return None
+    ivr_u = CACHE.get("users", {}).get(norm_p)
+    web_prof = CACHE.get("website_profiles_by_phone", {}).get(norm_p)
+    if web_prof:
+        full_name = f"{web_prof.get('first_name') or ''} {web_prof.get('last_name') or ''}".strip()
+        return {
+            "source": "website",
+            "profile_id": web_prof.get("id"),
+            "phone": norm_p,
+            "first_name": full_name or (ivr_u or {}).get("first_name") or "",
+            "city": str(web_prof.get("city") or "").strip(),
+            "address": str(web_prof.get("address") or "").strip(),
+            "community_code": normalize_code(web_prof.get("community_code") or ""),
+            "ivr_password": str((ivr_u or {}).get("ivr_password") or "").strip(),
+            "personal_tzintuk": bool((ivr_u or {}).get("personal_tzintuk") is True),
+            "is_active": True
+        }
+    return ivr_u
+
+def resolve_caller_session(session: dict, phone: str):
+    if session.get("user") and session.get("orders_authenticated"):
+        return
+    norm_p = normalize_phone(phone)
+    if not norm_p or len(norm_p) < 9:
+        session["account_type"] = "none"
+        return
+    user = find_any_user_by_phone(norm_p)
+    if user and user.get("source") == "website":
+        session["user"] = user
+        session["orders_authenticated"] = True
+        session["is_website_user"] = True
+        session["account_type"] = "website"
+        log_step(session.get("call_id", ""), phone, "AUTO_LOGIN", norm_p, f"מזוהה מאתר ({user['first_name']}) -> כניסה מיידית")
+        return
+    if user and user.get("source") == "ivr":
+        session["pending_login_user"] = user
+        session["account_type"] = "ivr"
+        return
+    session["account_type"] = "none"
+
+def load_data_from_db():
+    if not SUPABASE_URL or not SUPABASE_KEY or CACHE.get("is_loading"):
+        return
+    CACHE["is_loading"] = True
+    try:
+        try:
+            for pr in sb_get("price_list", {"limit": "50"}):
+                p_name = str(pr.get("name") or "").strip()
+                if any(w in p_name for w in ["ניהול", "תחנה", "נקודת מכירה"]):
+                    val = pr.get("price")
+                    if val and float(val) > 0:
+                        CACHE["station_fee"] = float(val)
+                        break
+        except Exception:
+            pass
+
+        web_by_phone = {}
+        for p in sb_get("profiles"):
+            if p.get("blocked") is True:
+                continue
+            for col in ("phone", "phone2"):
+                ph = normalize_phone(p.get(col))
+                if ph:
+                    web_by_phone[ph] = p
+        CACHE["website_profiles_by_phone"] = web_by_phone
+
+        users_dict = {}
+        for u in sb_get("ivr_users"):
+            if u.get("is_active") is False:
+                continue
+            ph = normalize_phone(u.get("phone"))
+            if ph:
+                u["source"] = "ivr"
+                users_dict[ph] = u
+        CACHE["users"] = users_dict
+
+        comm_dict = {}
+        for cc in sb_get("community_codes"):
+            c_val = normalize_code(cc.get("code"))
+            if c_val:
+                comm_dict[c_val] = {
+                    "code": str(cc.get("code") or "").strip(),
+                    "name": str(cc.get("community_name") or "").strip(),
+                    "note": str(cc.get("note") or "").strip()
+                }
+        CACHE["community_codes"] = comm_dict
+
+        disc_dict = {}
+        for d in sb_get("discounts"):
+            c_code = normalize_code(d.get("code"))
+            p_sku = str(d.get("product_sku") or "").strip()
+            sp = d.get("special_price")
+            if c_code and p_sku and sp is not None:
+                disc_dict[(c_code, p_sku)] = sp
+                disc_dict[(c_code.lstrip("0"), p_sku)] = sp
+        CACHE["discounts"] = disc_dict
+
+        cats_raw = sb_get("categories", {"order": "sort_order.asc"})
+        CACHE["categories"] = [{"category_id": str(c.get("key") or "").strip(), "category_name": str(c.get("name") or "").strip(), "sort_order": c.get("sort_order") or 0} for c in cats_raw if str(c.get("name") or "").strip()]
+
+        cities_raw = sb_get("cities", {"order": "sort_order.asc"})
+        CACHE["cities"] = [{"city_name": str(ct.get("name") or "").strip()} for ct in cities_raw if str(ct.get("name") or "").strip()]
+
+        prods = []
+        for p in sb_get("products", {"order": "sku.asc"}):
+            p_sku = str(p.get("sku") or "").strip()
+            p_name = str(p.get("name") or "").strip()
+            p_price = str(p.get("price") or "0").strip()
+            p_comm = "" if p.get("community_price") is None else str(p.get("community_price")).strip()
+            raw_details = str(p.get("details") or "").strip()
+            p_notes = "" if raw_details in ["-", "—", ""] else raw_details
+            p_cat_key = str(p.get("category") or "").strip()
+            if p_name:
+                prods.append({
+                    "sku": p_sku, "name": p_name, "price": p_price, "community_price": p_comm,
+                    "notes": p_notes, "category_key": p_cat_key, "attributes": parse_product_attributes(p.get("options"))
+                })
+        CACHE["products"] = prods
+
+        sales_rows = sb_get("sales", {"order": "created_at.desc"})
+        active_sale = next((s for s in sales_rows if not s.get("is_locked")), None) or (sales_rows[0] if sales_rows else None)
+        CACHE["active_sale"] = active_sale
+        CACHE["active_sale_id"] = active_sale.get("id") if active_sale else None
+
+        txs = []
+        for t in sb_get("orders", {"order": "created_at.desc"}):
+            txs.append({
+                "transaction_id": str(t.get("id") or ""), "timestamp": str(t.get("created_at") or ""),
+                "buyer_id": str(t.get("buyer_id") or ""), "phone": str(t.get("phone") or ""),
+                "user_name": str(t.get("buyer_name") or ""), "items": t.get("items") or [],
+                "items_detail": str(t.get("items_desc") or ""), "total_amount": str(t.get("total") or "0"),
+                "status": str(t.get("status") or ""), "method": str(t.get("method") or "")
+            })
+        CACHE["transactions"] = txs
+        CACHE["last_loaded"] = time.time()
+        print(f"[CACHE READY] חשבונות טלפון:{len(users_dict)} | אתר:{len(web_by_phone)} | מוצרים:{len(prods)} | דמי ניהול:{CACHE['station_fee']}", flush=True)
+    except Exception as e:
+        print(f"[Supabase ERROR] {e}", flush=True)
+    finally:
+        CACHE["is_loading"] = False
+
+@app.on_event("startup")
+async def startup_event():
+    load_data_from_db()
+
+@app.get("/refresh-cache")
+async def refresh_cache():
+    load_data_from_db()
+    return {"status": "success", "products_count": len(CACHE["products"]), "categories_count": len(CACHE["categories"]), "station_fee": CACHE["station_fee"]}
+
+def log_general_event(call_id: str, phone: str, event_type: str, details: str):
+    sb_insert("ivr_logs", {"call_id": str(call_id), "phone": str(phone), "event_type": event_type, "details": details})
+
+def save_new_user_to_db(user_data: dict):
+    phone = normalize_phone(user_data.get("phone") or "")
+    matched_profile = CACHE.get("website_profiles_by_phone", {}).get(phone)
+    profile_id = matched_profile.get("id") if matched_profile else None
+    tz_bool = bool(user_data.get("personal_tzintuk") in [True, "TRUE", "true", "1"])
+    row = {
+        "phone": phone, "first_name": str(user_data.get("first_name") or "").strip(),
+        "city": str(user_data.get("city") or "").strip(), "address": str(user_data.get("address") or "").strip(),
+        "community_code": str(user_data.get("community_code") or "").strip(),
+        "ivr_password": str(user_data.get("ivr_password") or "").strip(),
+        "personal_tzintuk": tz_bool, "profile_id": profile_id,
+        "is_active": True, "updated_at": datetime.utcnow().isoformat()
+    }
+    res = sb_insert("ivr_users", row, upsert=True, on_conflict="phone")
+    if res and isinstance(res, list) and res:
+        saved = res[0]
+        saved["source"] = "ivr"
+        user_data.update(saved)
+        sync_user_in_cache(saved)
+    else:
+        user_data["profile_id"] = profile_id
+        sync_user_in_cache(user_data)
+
+def update_user_in_db(user_data: dict):
+    phone = normalize_phone(get_user_phone(user_data))
+    if not phone:
+        return
+    matched = CACHE.get("website_profiles_by_phone", {}).get(phone)
+    profile_id = user_data.get("profile_id") or (matched.get("id") if matched else None)
+    patch_data = {
+        "first_name": get_user_name(user_data), "city": get_user_city(user_data),
+        "address": get_user_address(user_data), "community_code": get_user_community(user_data),
+        "ivr_password": get_user_password(user_data), "personal_tzintuk": is_user_personal_tzintuk(user_data),
+        "profile_id": profile_id, "updated_at": datetime.utcnow().isoformat()
+    }
+    sb_patch("ivr_users", {"phone": f"eq.{phone}"}, patch_data)
+
+def log_transaction_to_db(session_data: dict, is_successful: bool = True):
+    user = session_data.get("user") or {}
+    cart = session_data.get("cart", [])
+    fee = get_station_fee()
+    total_sum = session_data.get("total_sum_with_fee", sum(item['total'] for item in cart) + fee)
+    phone = get_user_phone(user) or normalize_phone(session_data.get("phone", ""))
+    buyer_id = user.get("profile_id") or (CACHE.get("website_profiles_by_phone", {}).get(phone, {}).get("id"))
+    buyer_name = get_user_name(user) or "מאזין"
+    
+    city = get_user_city(user)
+    addr = get_user_address(user)
+    station = f"{city} - {addr}".strip(" -")
+    if not station:
+        act_sale = CACHE.get("active_sale") or {}
+        station = act_sale.get("region") or act_sale.get("name") or "חלוקה מרכזית"
+
+    order_items = []
+    desc_parts = []
+    for item in cart:
+        sku_raw = str(item.get("sku") or "").strip()
+        sku_val = int(sku_raw) if sku_raw.isdigit() else sku_raw
+        qty = int(item.get("qty") or 1)
+        unit_p = round(float(item.get("total") or 0) / qty, 2) if qty > 0 else 0
+        if float(unit_p).is_integer():
+            unit_p = int(unit_p)
+        obj = {"sku": sku_val, "name": item["name"], "qty": qty, "price": unit_p}
+        if item.get("opts"):
+            obj["opts"] = item["opts"]
+        order_items.append(obj)
+        desc_parts.append(f"{item['name']} x{qty}")
+
+    desc_parts.append("דמי ניהול נקודת מכירה")
+    order_id = session_data.get("active_order_id")
+    if not order_id:
+        order_id = f"IVR{int(time.time() * 1000)}{random.randint(10, 99)}"
+        session_data["active_order_id"] = order_id
+
+    order_row = {
+        "id": order_id, "buyer_id": buyer_id, "buyer_name": buyer_name,
+        "phone": phone, "station": station, "items": order_items,
+        "items_desc": ", ".join(desc_parts), "total": total_sum,
+        "method": "אשראי - טלפוני", "sale_id": CACHE.get("active_sale_id"),
+        "status": "נקלטה במערכת" if is_successful else "ממתין לתשלום",
+        "transaction_id": str(session_data.get("call_id") or "")
+    }
+    sb_insert("orders", order_row, upsert=True, on_conflict="id")
 
 # -------------------------------------------------------------------
-# 6. מסכי תפריט ראשי, הזמנות, אזור אישי, הרשמה וקופה
+# שלבי השיחה ומסכים
 # -------------------------------------------------------------------
-WELCOME_TEXT = (
-    "שלום וברוכים הבאים למערכת המכירות שעל ידי איגוד עמלי תורה בארץ הקודש. "
-    "להודעות ועידכונים הקישו 1, לכניסה למערכת ההזמנות הקישו 2, "
-    "לאזור האישי הקישו 3, לרישום לקבלת צינתוקים כשעולה הודעה חדשה הקישו 4, "
-    "להשארת הודעה להנהלה הקישו 5"
-)
+WELCOME_TEXT = "שלום וברוכים הבאים למערכת המכירות שעל ידי איגוד עמלי תורה בארץ הקודש. להודעות ועידכונים הקישו 1, לכניסה למערכת ההזמנות הקישו 2, לאזור האישי הקישו 3, לרישום לקבלת צינתוקים כשעולה הודעה חדשה הקישו 4, להשארת הודעה להנהלה הקישו 5"
 
 def show_welcome(session: dict, prefix_chain: str = "", return_to_root: bool = False) -> Response:
     session["step"] = "WELCOME"
@@ -1459,10 +930,7 @@ def show_category_products_menu(session: dict, prefix_chain: str = "") -> Respon
     cat_key = str(session.get("selected_cat_key") or "").strip().lower()
     cat_name = str(session.get("selected_cat") or "").strip().lower()
 
-    filtered = [
-        p for p in CACHE["products"]
-        if str(p.get("category_key", "")).strip().lower() in [cat_key, cat_name]
-    ]
+    filtered = [p for p in CACHE["products"] if str(p.get("category_key", "")).strip().lower() in [cat_key, cat_name]]
     if not filtered:
         return show_categories(session, prefix_chain="t-לא נמצאו מוצרים בקטגוריה זו")
 
@@ -1515,6 +983,7 @@ def play_current_product(session: dict, prefix_chain: str = "") -> Response:
         parts.append(f"t-הנחה לחברי הקהילה {effective_price} שקלים")
     if p_notes:
         parts.append(f"t-הערה {p_notes}")
+    # שימוש בהודעה 020 המעודכנת
     parts.append(audio_or_tts("020", "להוספת המוצר לסל הקישו את כמות היחידות אותם תרצו להוסיף לסל ולסיום הקישו סולמית למוצר הבא הקישו סולמית בלבד"))
 
     return Response(content=f"read={sound_seq(*parts)}=product_choice,{options}&rate=3&tts_rate=3", media_type="text/plain; charset=utf-8")
@@ -1601,7 +1070,6 @@ def initiate_checkout(session: dict, prefix_chain: str = "") -> Response:
     session["total_sum_with_fee"] = int(total_with_fee) if float(total_with_fee).is_integer() else round(total_with_fee, 2)
     session["step"] = "CONFIRM_CHECKOUT_FEE"
 
-    # השמעת הקלטה 026 + 027 + סכום + 025
     fee_part = audio_or_tts("026", f"על כל הזמנה תחויבו בנוסף לתשלום הכולל סך של {fee_str} שקלים דמי ניהול תחנה")
     chain = sound_seq(
         prefix_chain,
@@ -1633,46 +1101,35 @@ def finish_checkout(session: dict, background_tasks: BackgroundTasks) -> Respons
 
 def show_personal_area_menu(session: dict, prefix_chain: str = "") -> Response:
     session["step"] = "PERSONAL_AREA_MENU"
-    msg = (
-        "איזור אישי. לעידכון הפרטים שלכם הקישו 1, להיסטוריית העיסקאות האחרונות הקישו 2, "
-        "לשמיעת ההודעות שהושארו מההנהלה הקישו 3, לרישום ראשוני הקישו 4, לחזרה לתפריט הראשי הקישו כוכבית"
-    )
+    msg = "איזור אישי. לעידכון הפרטים שלכם הקישו 1, להיסטוריית העיסקאות האחרונות הקישו 2, לשמיעת ההודעות שהושארו מההנהלה הקישו 3, לרישום ראשוני הקישו 4, לחזרה לתפריט הראשי הקישו כוכבית"
     return yemot_read(msg, "personal_choice", opts_menu(1, 1, 5, allow_star=True), prefix_chain=prefix_chain)
 
 def show_update_field_step(session: dict, field_step: str, prefix_chain: str = "") -> Response:
     user = session.get("user") or {}
     session["step"] = field_step
-
     if field_step == "UPD_NAME_MENU":
         val = clean_tts(get_user_name(user))
         return yemot_read(f"שם: {val or 'לא עודכן'}. לעדכון הקישו 1, להמשך הקישו 2, לחזרה הקישו כוכבית", "upd_name_choice", opts_menu(), prefix_chain=prefix_chain)
-
     if field_step == "UPD_CITY_MENU":
         val = clean_tts(get_user_city(user))
         return yemot_read(f"עיר: {val or 'לא עודכנה'}. לעדכון הקישו 1, להמשך הקישו 2, לחזרה הקישו כוכבית", "upd_city_choice", opts_menu(), prefix_chain=prefix_chain)
-
     if field_step == "UPD_ADDR_MENU":
         val = clean_tts(get_user_address(user))
         return yemot_read(f"כתובת: {val or 'לא עודכנה'}. לעדכון הקישו 1, להמשך הקישו 2, לחזרה הקישו כוכבית", "upd_addr_choice", opts_menu(), prefix_chain=prefix_chain)
-
     if field_step == "UPD_PHONE_MENU":
         val = clean_tts(get_user_phone(user))
         return yemot_read(f"טלפון: {val or 'לא עודכן'}. לעדכון הקישו 1, להמשך הקישו 2, לחזרה הקישו כוכבית", "upd_phone_choice", opts_menu(), prefix_chain=prefix_chain)
-
     if field_step == "UPD_COMMUNITY_MENU":
         comm_code = get_user_community(user)
         valid, comm_name = validate_community_code(comm_code)
         val_desc = f"{comm_code} ({comm_name})" if valid else "לא עודכן"
         return yemot_read(f"קוד קהילה: {val_desc}. לעדכון הקישו 1, להמשך הקישו 2, לחזרה הקישו כוכבית", "upd_comm_choice", opts_menu(), prefix_chain=prefix_chain)
-
     if field_step == "UPD_PASS_MENU":
         val = clean_tts(get_user_password(user))
         return yemot_read(f"סיסמא: {val or 'לא הוגדרה'}. לעדכון הקישו 1, להמשך הקישו 2, לחזרה הקישו כוכבית", "upd_pass_choice", opts_menu(), prefix_chain=prefix_chain)
-
     if field_step == "UPD_TZINTUK_MENU":
         status = "רשום" if is_user_personal_tzintuk(user) else "אינך רשום"
         return yemot_read(f"סטטוס קבלת צינתוק אישי: {status}. לרישום לקבלת צינתוק אישי הקישו 1, לסיום וחזרה לאזור האישי הקישו 2, לחזרה הקישו כוכבית", "upd_tzintuk_choice", opts_menu(), prefix_chain=prefix_chain)
-
     return show_personal_area_menu(session)
 
 def parse_tx_datetime(ts: str) -> tuple[str, str]:
@@ -1684,12 +1141,6 @@ def parse_tx_datetime(ts: str) -> tuple[str, str]:
         return dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M")
     except Exception:
         pass
-    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%d/%m/%Y %H:%M:%S", "%d/%m/%Y %H:%M", "%Y-%m-%d"):
-        try:
-            dt = datetime.strptime(s, fmt)
-            return dt.strftime("%d/%m/%Y"), dt.strftime("%H:%M")
-        except ValueError:
-            pass
     parts = s.split()
     return (clean_tts(parts[0]) if len(parts) >= 1 else ""), (clean_tts(parts[1][:5]) if len(parts) >= 2 else "")
 
@@ -1704,7 +1155,6 @@ def show_tx_history_list(session: dict, prefix_chain: str = "") -> Response:
         if (prof_uuid and str(t.get("buyer_id") or "") == prof_uuid)
         or (norm_uph and normalize_phone(t.get("phone", "")) == norm_uph)
     ]
-
     last_10 = user_txs[:10]
     if not last_10:
         return show_personal_area_menu(session, prefix_chain="t-לא נמצאו עסקאות קודמות במערכת")
@@ -1738,7 +1188,6 @@ def show_tx_history_detail(session: dict) -> Response:
 
     tx = tx_list[idx]
     session["step"] = "TX_HISTORY_ITEM"
-
     detail_msg = f"פירוט המוצרים בעסקה: {clean_tts(tx.get('items_detail', ''))}. סוף עסקה. לשמיעת פירוט העסקה הקישו 1, לעסקה הבאה הקישו 2, ליציאה הקישו 3"
     return yemot_read(detail_msg, "tx_item_choice", opts_menu(1, 1, 5, allow_star=True))
 
@@ -1750,8 +1199,13 @@ def start_registration_on_caller(session: dict, caller_phone: str, return_to: st
     if norm_p and norm_p.isdigit() and len(norm_p) >= 9:
         session["reg_data"]["phone"] = norm_p
         session["step"] = "REG_NAME"
-        log_step(session.get("call_id", ""), caller_phone, "REG_AUTO_PHONE", norm_p, "השמעת 001 ומעבר ישיר להקלטת שם 004")
-        return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True, prefix_chain=audio_or_tts("001", "מספר הטלפון שלכם אינו מופיע במערכת הינכם מועברים לרישום"))
+        log_step(session.get("call_id", ""), caller_phone, "REG_AUTO_PHONE", norm_p, "השמעת 001 ולאחריה הקלטת שם 004")
+        # 001 מוקלט + 004 מוקלט עם t- גיבוי
+        return yemot_read_record(
+            "אנא הקליטו את שמכם המלא ולסיום הקישו סולמית",
+            "reg_name", "", "004", skip_menu=True,
+            prefix_chain=audio_or_tts("001", "מספר הטלפון שלכם אינו מופיע במערכת הינכם מועברים לרישום")
+        )
 
     session["step"] = "REG_PHONE"
     return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "reg_phone", opts_digits_confirm(10, 1, 6, allow_star=True), "003", prefix_chain="t-המספר ממנו אתם מחייגים אינו מזוהה")
@@ -1760,7 +1214,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
     session["auth_target"] = target
     resolve_caller_session(session, phone)
 
-    # 1. רשום באתר -> מחובר אוטומטית מיד!
     if session.get("orders_authenticated") and session.get("user"):
         if target == "PERSONAL_UPDATE":
             return show_update_field_step(session, "UPD_NAME_MENU")
@@ -1768,7 +1221,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
             return show_tx_history_list(session)
         return check_abandoned_cart_or_proceed(session)
 
-    # 2. רשום בטלפון -> סיסמה בלבד (011)
     ivr_u = session.get("pending_login_user")
     if ivr_u:
         saved_pass = get_user_password(ivr_u)
@@ -1778,7 +1230,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
         session["step"] = "LOGIN_PASS"
         return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
 
-    # 3. לא רשום -> רישום מיד על המספר המחייג (001 -> 004)
     reg_ret = "PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
     return start_registration_on_caller(session, phone, return_to=reg_ret)
 
@@ -1799,7 +1250,7 @@ def start_forgot_password(session: dict, background_tasks: BackgroundTasks) -> R
     return yemot_read("שיחת קוד אימות נשלחה כעת למספר הטלפון הרשום בחשבונך. לאחר קבלת הקוד בן 6 הספרות הקישו אותו כאן.", "forgot_otp_input", opts_menu(6, 1, 10, allow_star=True))
 
 # -------------------------------------------------------------------
-# 7. נתיבי ה-Webhook (שלוחה ראשית / ושלוחה /D לחזרה מצינתוק)
+# ניתוב שיחה ראשית
 # -------------------------------------------------------------------
 @app.api_route("/tzintuk-done", methods=["GET", "POST", "HEAD"])
 async def tzintuk_done_handler(request: Request, background_tasks: BackgroundTasks):
@@ -1825,7 +1276,6 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         token = params.get("token") or YEMOT_TOKEN
         api_ext = params.get("ApiExtension", "").strip()
 
-        # ניתוק שיחה
         if params.get("hangup") == "yes":
             ext_hangup = params.get("ApiHangupExtension", "")
             sess = SESSIONS.get(call_id)
@@ -1901,14 +1351,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         is_awaiting_c = step in ["REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]
         if is_awaiting_c or (from_tzintuk_endpoint and "reg_password" not in params and "reg_end_choice" not in params and step in ["WELCOME", "REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]):
             pending_c = pop_pending_tzintuk(call_id, phone)
-            rtype = (pending_c or {}).get("return_type")
-            if not rtype:
-                if step == "UPD_RETURN_FROM_TZINTUK":
-                    rtype = "UPD"
-                elif step == "GABAI_RETURN_FROM_TZINTUK":
-                    rtype = "GABAI"
-                else:
-                    rtype = "REG"
+            rtype = (pending_c or {}).get("return_type") or ("UPD" if step == "UPD_RETURN_FROM_TZINTUK" else ("GABAI" if step == "GABAI_RETURN_FROM_TZINTUK" else "REG"))
 
             if rtype == "REG":
                 if pending_c:
@@ -1981,7 +1424,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return yemot_read(msg, "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False), prefix_chain=err_wrong_key)
 
         # ---------------------------------------------------------
-        # תפריט ראשי (השמעת 041)
+        # תפריט ראשי
         # ---------------------------------------------------------
         if step == "WELCOME":
             if not user_input and not session.get("entry_cart_handled"):
@@ -2032,7 +1475,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return show_welcome(session, prefix_chain=err_wrong_key)
 
         # ---------------------------------------------------------
-        # הזנת טלפון ידנית (למספר חסוי בלבד) + סיסמה (011)
+        # התחברות
         # ---------------------------------------------------------
         elif step == "LOGIN_PHONE":
             if is_back:
@@ -2255,11 +1698,11 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 session["step"] = "REG_COMMUNITY_CHOICE"
                 return yemot_read("להקשת קוד הקהילה שלכם הקישו 1 להמשך ללא הקשת קוד קהילה הקישו 2", "reg_community_choice", opts_menu(), "007")
             if not user_input or not user_input.isdigit() or len(user_input) != 6:
-                return yemot_read("הקוד חייב להיות בן 6 ספרות בלבד, אנא הקישו שוב ולאחר מכן סולמית", "reg_password", opts_digits_confirm(6, 1, 6, allow_star=True))
+                return yemot_read("הקוד חייב להיות בן 6 ספרות בלבד, אנא הקישו שוב ולאחר מכן סולמית", "reg_password", opts_digits_confirm(6, 1, 6, allow_star=True), "009")
 
             session["reg_data"]["password"] = user_input
             user_info = session["reg_data"]
-            matched_prof = _find_matching_website_profile(user_info.get("phone", ""))
+            matched_prof = CACHE.get("website_profiles_by_phone", {}).get(user_info.get("phone", ""))
             new_user = {
                 "source": "ivr",
                 "phone": normalize_phone(user_info.get("phone", "")),
