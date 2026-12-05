@@ -20,7 +20,7 @@ from fastapi.responses import Response
 import imageio_ffmpeg
 import speech_recognition as sr
 
-app = FastAPI(title="Yemot Sales IVR System - Clean Audio/TTS")
+app = FastAPI(title="Yemot Sales IVR System - Unchained Audio")
 
 app.add_middleware(
     CORSMiddleware,
@@ -30,7 +30,7 @@ app.add_middleware(
 )
 
 # ===================================================================
-# 1. הגדרה לפתיחה/סגירה של שלוחות תפריט ראשי (True = פתוח, False = סגור)
+# 1. הגדרה לפתיחה/סגירה של שלוחות תפריט ראשי
 OPEN_BRANCHES = {
     "1": True,   # שלוחה 1: הודעות
     "2": True,   # שלוחה 2: הזמנות
@@ -44,7 +44,7 @@ ALLOWED_PHONES_WHEN_CLOSED = [
     "0529999999"
 ]
 
-# 2. הגדרות שמע - רק הקבצים המאושרים יושמעו מתיקיית ההקלטות (ובחסרון - TTS אוטומטי)
+# 2. הגדרות שמע
 USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
@@ -91,7 +91,6 @@ CACHE = {
     "station_fee": 10.0,
     "active_sale": None,
     "active_sale_id": None,
-    "yemot_audio_stems": None,
     "last_loaded": 0.0,
     "is_loading": False
 }
@@ -155,7 +154,7 @@ STEP_PARAM_MAP = {
 }
 
 # -------------------------------------------------------------------
-# 0. חיבור ל-Supabase REST API
+# חיבור ל-Supabase
 # -------------------------------------------------------------------
 def sb_headers(extra: Optional[dict] = None) -> dict:
     h = {"apikey": SUPABASE_KEY, "Authorization": f"Bearer {SUPABASE_KEY}", "Content-Type": "application/json"}
@@ -214,7 +213,7 @@ def sb_delete(table: str, filters: dict):
         print(f"[Supabase DELETE:{table} EXC] {e}", flush=True)
 
 # -------------------------------------------------------------------
-# לוגר ועזר
+# עזר וניקוי
 # -------------------------------------------------------------------
 def log_step(call_id: str, phone: str, step: str, user_input: str, action: str):
     ts = datetime.now().strftime("%H:%M:%S")
@@ -267,48 +266,15 @@ def normalize_phone(val: Any) -> str:
     return digits
 
 # -------------------------------------------------------------------
-# בדיקת קבצי השמע מול ימות (דיווח ללוג + החלפה אוטומטית ל-TTS בחסרון)
+# השמעת קבצים נקייה (ללא שרשור בעייתי ב-read)
 # -------------------------------------------------------------------
-def check_yemot_audio_files():
-    if not YEMOT_TOKEN:
-        print("[AUDIO CHECK ERROR] YEMOT_TOKEN חסר", flush=True)
-        return
-    try:
-        r = requests.get("https://www.call2all.co.il/ym/api/GetIVR2Dir", params={"token": YEMOT_TOKEN, "path": f"ivr2:/{AUDIO_FOLDER}"}, timeout=10)
-        j = r.json()
-        if j.get("responseStatus") != "OK":
-            print(f"[AUDIO CHECK WARNING] לא ניתן לקרוא תיקייה 'ivr2:/{AUDIO_FOLDER}': {j.get('message')}", flush=True)
-            return
-
-        raw_names = [str(f.get("name") or "") for f in (j.get("files") or [])]
-        if not raw_names:
-            print(f"[AUDIO CHECK WARNING] תיקייה 'ivr2:/{AUDIO_FOLDER}' החזירה 0 קבצים - שומר על מצב ברירת מחדל", flush=True)
-            return
-
-        stems = {os.path.splitext(n)[0].strip() for n in raw_names}
-        CACHE["yemot_audio_stems"] = stems
-
-        missing = sorted([f for f in AVAILABLE_AUDIO_FILES if f not in stems])
-        print(f"[AUDIO CHECK] 'ivr2:/{AUDIO_FOLDER}' | סה\"כ קבצים={len(raw_names)} | נמצאו={sorted(list(stems))[:35]}", flush=True)
-        if missing:
-            print(f"[AUDIO MISSING ERROR] הקבצים הבאים חסרים בתיקייה '/{AUDIO_FOLDER}' ויושמעו ב-TTS אוטומטית: {missing}", flush=True)
-        else:
-            print(f"[AUDIO CHECK OK] כל {len(AVAILABLE_AUDIO_FILES)} ההקלטות המאושרות נמצאו!", flush=True)
-    except Exception as e:
-        print(f"[AUDIO CHECK EXC] {e}", flush=True)
-
-def sound_seq(*items: str) -> str:
-    return ".".join([x for x in items if x])
+def audio_file(file_num: str) -> str:
+    return f"f-{AUDIO_FOLDER}/{file_num}"
 
 def audio_or_tts(file_num: str, fallback_text: str = "") -> str:
-    """אם הקובץ מאושר ונמצא בימות -> קובץ. אם חסר -> מדפיס ללוג ומחליף ל-TTS."""
-    clean_txt = clean_tts(fallback_text)
     if USE_AUDIO_FILES and file_num in AVAILABLE_AUDIO_FILES:
-        stems = CACHE.get("yemot_audio_stems")
-        if stems is not None and file_num not in stems:
-            print(f"[AUDIO PLAYBACK ERROR] קובץ '{file_num}' חסר בימות ('/{AUDIO_FOLDER}') -> עובר להקראה רובוטית", flush=True)
-            return f"t-{clean_txt}" if clean_txt else ""
-        return f"f-/{AUDIO_FOLDER}/{file_num}"
+        return audio_file(file_num)
+    clean_txt = clean_tts(fallback_text)
     return f"t-{clean_txt}" if clean_txt else ""
 
 def yemot_num(val) -> str:
@@ -341,34 +307,30 @@ def opts_digits_confirm(max_d: int, min_d: int = 1, sec: int = 6, allow_star: bo
 
 def opts_digits_no_confirm(max_d: int, min_d: int = 1, sec: int = 6, allow_star: bool = True) -> str:
     block_star = "no" if allow_star else "yes"
-    return f"no,{max_d},{min_d},{sec},Digits,{block_star},no,,,,,,,no"
+    return f"no,{max_d},{min_d},{sec},Digits,{block_star},no"
 
 def yemot_resp(content: str) -> Response:
     print(f"[YEMOT OUT] {content}", flush=True)
     return Response(content=content, media_type="text/plain; charset=utf-8")
 
-def yemot_read(text: str, var_name: str, options: str = None, file_num: str = "", prefix_chain: str = "") -> Response:
+def yemot_read(text: str, var_name: str, options: str = None, file_num: str = "") -> Response:
     opts = options or opts_menu()
-    sound_str = sound_seq(prefix_chain, audio_or_tts(file_num, text))
+    sound_str = audio_or_tts(file_num, text)
     return yemot_resp(f"read={sound_str}={var_name},{opts}&rate=3&tts_rate=3")
 
-def yemot_read_chain(sound_chain: str, var_name: str, options: str = None) -> Response:
-    opts = options or opts_menu()
-    return yemot_resp(f"read={sound_chain}={var_name},{opts}&rate=3&tts_rate=3")
-
-def yemot_read_record(text: str, var_name: str, record_folder: str = "", file_num: str = "", skip_menu: bool = True, prefix_chain: str = "") -> Response:
-    sound_str = sound_seq(prefix_chain, audio_or_tts(file_num, text))
+def yemot_read_record(text: str, var_name: str, record_folder: str = "", file_num: str = "", skip_menu: bool = True) -> Response:
+    sound_str = audio_or_tts(file_num, text)
     folder = record_folder if (record_folder and record_folder != "/") else ""
     end_menu = "no" if skip_menu else ""
     return yemot_resp(f"read={sound_str}={var_name},no,record,{folder},,{end_menu}")
 
-def yemot_msg(text: str, file_num: str = "", prefix_chain: str = "", extra_params: str = "") -> Response:
-    sound_str = sound_seq(prefix_chain, audio_or_tts(file_num, text))
+def yemot_msg(text: str, file_num: str = "", extra_params: str = "") -> Response:
+    sound_str = audio_or_tts(file_num, text)
     suffix = f"&{extra_params}" if extra_params else ""
     return yemot_resp(f"id_list_message={sound_str}&rate=3&tts_rate=3{suffix}")
 
 # -------------------------------------------------------------------
-# סלים, צינתוקים, שמע ונתונים
+# סלים, צינתוקים, נתונים
 # -------------------------------------------------------------------
 def _load_json_file(path: str) -> dict:
     if os.path.exists(path):
@@ -391,8 +353,7 @@ def save_abandoned_cart(user_id: str, phone: str, cart: list, user: Optional[dic
         return
     record = {"cart": list(cart), "user_id": str(user_id or ""), "phone": str(phone or ""), "user": user, "updated_at": datetime.now().timestamp()}
     disk = _load_json_file(SAVED_CARTS_FILE)
-    db_rows = []
-    keys_to_save = {k for k in [f"uid:{normalize_phone(user_id) or user_id}" if user_id else "", f"ph:{normalize_phone(phone) or phone}" if phone else ""] if k}
+    db_rows, keys_to_save = [], {k for k in [f"uid:{normalize_phone(user_id) or user_id}" if user_id else "", f"ph:{normalize_phone(phone) or phone}" if phone else ""] if k}
     for k in keys_to_save:
         SAVED_CARTS[k], disk[k] = record, record
         db_rows.append({"cart_key": k, "user_id": str(user_id or ""), "phone": str(phone or ""), "cart": list(cart), "updated_at": datetime.utcnow().isoformat()})
@@ -626,7 +587,6 @@ def load_data_from_db():
         return
     CACHE["is_loading"] = True
     try:
-        check_yemot_audio_files()
         try:
             for pr in sb_get("price_list", {"limit": "50"}):
                 if any(w in str(pr.get("name") or "") for w in ["ניהול", "תחנה", "נקודת מכירה"]):
@@ -831,8 +791,9 @@ def redirect_to_tzintuk_c(session: dict, call_id: str, phone: str, return_type: 
 def send_otp_tzintuk_call(target_phone: str, otp_code: str):
     if not target_phone or not OTP_YEMOT_TOKEN:
         return
+    digits_spaced = " ".join(list(otp_code))
     OTP_PENDING[target_phone] = otp_code
-    params = {"token": OTP_YEMOT_TOKEN, "phones": target_phone, "ttsMessage": f"שלום, קוד האימות שלך לאיפוס הסיסמא הוא: {' '.join(list(otp_code))}.", "repeatFile": "3", "ttsRate": "-2"}
+    params = {"token": OTP_YEMOT_TOKEN, "phones": target_phone, "ttsMessage": f"שלום, קוד האימות שלך לאיפוס הסיסמא הוא: {digits_spaced}.", "repeatFile": "3", "ttsRate": "-2"}
     if OTP_CALLER_ID:
         params["callerId"] = OTP_CALLER_ID
     try:
@@ -885,17 +846,16 @@ def show_cities_menu(session: dict, target_step: str, var_name: str, prefix_chai
         return show_update_field_step(session, "UPD_ADDR_MENU", prefix_chain="t-לא הוגדרו ערים ברשימה")
 
     max_d = max(1, len(str(len(cities))))
-    opts = opts_menu(max_d, 1, 8, allow_star=True)
-    print(f"[CITIES MENU] סה\"כ ערים={len(cities)} | max_d={max_d} | opts={opts}", flush=True)
     session["step"] = target_step
 
     parts = [prefix_chain, audio_or_tts("005", "אנא בחרו את עיר המגורים שלכם")]
     for i, ct in enumerate(cities, 1):
         c_name = clean_tts(ct['city_name'])
-        p13 = audio_or_tts("013", f"ל{c_name}")
-        p14 = audio_or_tts("014", f"הקישו {i}")
-        parts.extend([p13, f"t-{c_name}" if p13.startswith("f-") else "", p14, f"n-{i}" if p14.startswith("f-") else ""])
-    return yemot_read_chain(sound_seq(*parts), var_name, opts)
+        parts.extend([
+            audio_or_tts("013", f"ל{c_name}"),
+            audio_or_tts("014", f"הקישו {i}")
+        ])
+    return yemot_read_chain(sound_seq(*parts), var_name, opts_menu(max_d, 1, 7, allow_star=True))
 
 def check_abandoned_cart_or_proceed(session: dict) -> Response:
     user = session.get("user", {})
@@ -918,9 +878,10 @@ def show_categories(session: dict, prefix_chain: str = "") -> Response:
     parts = [prefix_chain, audio_or_tts("012", "תפריט ההזמנות")]
     for i, c in enumerate(cats, 1):
         c_name = clean_tts(c['category_name'])
-        p13 = audio_or_tts("013", f"ל{c_name}")
-        p14 = audio_or_tts("014", f"הקישו {i}")
-        parts.extend([p13, f"t-{c_name}" if p13.startswith("f-") else "", p14, f"n-{i}" if p14.startswith("f-") else ""])
+        parts.extend([
+            audio_or_tts("013", f"ל{c_name}"),
+            audio_or_tts("014", f"הקישו {i}")
+        ])
     parts.append(audio_or_tts("015", "לבחירת מוצר לפי מקט הקישו 0 למעבר לתשלום הקישו 9 לחזרה לתפריט הראשי הקישו כוכבית"))
     return yemot_read_chain(sound_seq(*parts), "cat_choice", opts_menu(max_d, 1, 7, allow_star=True))
 
@@ -938,9 +899,10 @@ def show_category_products_menu(session: dict, prefix_chain: str = "") -> Respon
     parts = [prefix_chain]
     for i, p in enumerate(filtered, 1):
         p_name = clean_tts(p['name'])
-        p16 = audio_or_tts("016", f"ל{p_name}")
-        p14 = audio_or_tts("014", f"הקישו {i}")
-        parts.extend([p16, f"t-{p_name}" if p16.startswith("f-") else "", p14, f"n-{i}" if p14.startswith("f-") else ""])
+        parts.extend([
+            audio_or_tts("016", f"ל{p_name}"),
+            audio_or_tts("014", f"הקישו {i}")
+        ])
     parts.append(audio_or_tts("015", "לבחירת מוצר לפי מקט הקישו 0 למעבר לתשלום הקישו 9 לחזרה לתפריט הקודם הקישו כוכבית"))
     return yemot_read_chain(sound_seq(*parts), "prod_list_choice", opts_menu(max_d, 1, 7, allow_star=True))
 
@@ -965,22 +927,19 @@ def play_current_product(session: dict, prefix_chain: str = "") -> Response:
     session["step"] = "PRODUCT_LOOP"
     options = "no,3,1,6,No,no,no,,,1,Ok,NEXT,,no"
 
-    p17 = audio_or_tts("017", f"מוצר {p_name}")
-    p18 = audio_or_tts("018", f"מקט {p_sku}")
-    p19 = audio_or_tts("019", f"מחיר המוצר {reg_price_str} שקלים")
-    p20 = audio_or_tts("020", "להוספת המוצר לסל הקישו את כמות היחידות אותם תרצו להוסיף לסל ולסיום הקישו סולמית למוצר הבא הקישו סולמית בלבד")
-
     parts = [
         prefix_chain,
-        p17, f"t-{p_name}" if p17.startswith("f-") else "",
-        p18, yemot_digits(p_sku) if p18.startswith("f-") else "",
-        p19, yemot_amount(reg_price_str) if p19.startswith("f-") else ""
+        audio_or_tts("017", f"מוצר {p_name}"),
+        audio_or_tts("018", f"מקט {p_sku}"),
+        yemot_digits(p_sku),
+        audio_or_tts("019", f"מחיר המוצר {reg_price_str} שקלים"),
+        yemot_amount(reg_price_str)
     ]
     if show_discount:
         parts.append(f"t-הנחה לחברי הקהילה {effective_price} שקלים")
     if p_notes:
         parts.append(f"t-הערה {p_notes}")
-    parts.append(p20)
+    parts.append(audio_or_tts("020", "להוספת המוצר לסל הקישו את כמות היחידות אותם תרצו להוסיף לסל ולסיום הקישו סולמית למוצר הבא הקישו סולמית בלבד"))
 
     return yemot_resp(f"read={sound_seq(*parts)}=product_choice,{options}&rate=3&tts_rate=3")
 
@@ -1007,12 +966,15 @@ def show_confirm_add_item(session: dict, prefix_chain: str = "") -> Response:
     item_total = qty * float(effective_price)
     session["step"] = "CONFIRM_ADD_ITEM"
 
-    p22 = audio_or_tts("022", f"נבחרו {qty}")
-    p23 = audio_or_tts("023", "מוצרים")
-    p24 = audio_or_tts("024", f"המחיר הכולל הינו {format_price(item_total)} שקלים")
-    p25 = audio_or_tts("025", "לאישור הקישו 1 לביטול הקישו 2")
-
-    chain = sound_seq(prefix_chain, p22, yemot_num(qty) if p22.startswith("f-") else "", p23, p24, yemot_amount(item_total) if p24.startswith("f-") else "", p25)
+    chain = sound_seq(
+        prefix_chain,
+        audio_or_tts("022", f"נבחרו {qty}"),
+        yemot_num(qty),
+        audio_or_tts("023", "מוצרים"),
+        audio_or_tts("024", f"המחיר הכולל הינו {format_price(item_total)} שקלים"),
+        yemot_amount(item_total),
+        audio_or_tts("025", "לאישור הקישו 1 לביטול הקישו 2")
+    )
     return yemot_read_chain(chain, "confirm_add_choice", opts_menu(1, 1, 6, allow_star=True))
 
 def add_product_to_cart_final(session: dict) -> Response:
@@ -1050,11 +1012,14 @@ def initiate_checkout(session: dict, prefix_chain: str = "") -> Response:
     session["total_sum_with_fee"] = int(total_with_fee) if float(total_with_fee).is_integer() else round(total_with_fee, 2)
     session["step"] = "CONFIRM_CHECKOUT_FEE"
 
-    p26 = audio_or_tts("026", f"על כל הזמנה תחויבו בנוסף לתשלום הכולל סך של {fee_str} שקלים דמי ניהול תחנה")
-    p27 = audio_or_tts("027", f"הסכום לתשלום הינו {total_str} שקלים")
-    p25 = audio_or_tts("025", "לאישור הקישו 1 לביטול הקישו 2")
-
-    chain = sound_seq(prefix_chain, p26, p27, yemot_amount(total_str) if p27.startswith("f-") else "", p25)
+    fee_part = audio_or_tts("026", f"על כל הזמנה תחויבו בנוסף לתשלום הכולל סך של {fee_str} שקלים דמי ניהול תחנה")
+    chain = sound_seq(
+        prefix_chain,
+        fee_part,
+        audio_or_tts("027", f"הסכום לתשלום הינו {total_str} שקלים"),
+        yemot_amount(total_str),
+        audio_or_tts("025", "לאישור הקישו 1 לביטול הקישו 2")
+    )
     return yemot_read_chain(chain, "checkout_confirm_choice", opts_menu(1, 1, 6, allow_star=True))
 
 def finish_checkout(session: dict, background_tasks: BackgroundTasks) -> Response:
@@ -1142,8 +1107,9 @@ def start_registration_on_caller(session: dict, caller_phone: str, return_to: st
     norm_p = normalize_phone(caller_phone)
     if norm_p and norm_p.isdigit() and len(norm_p) >= 9:
         session["reg_data"]["phone"] = norm_p
-        session["step"] = "REG_INTRO"
-        return yemot_read("מספר הטלפון שלכם אינו מופיע במערכת הינכם מועברים לרישום", "reg_intro", "no,1,1,1,No,no,no,,,1,Ok,GO,,no", "001")
+        session["step"] = "REG_NAME"
+        # שלב 1: משמיע את 001 לבד, ועובר מיד ל-REG_NAME שמשמיע את 004 ומקליט את השם!
+        return yemot_read("מספר הטלפון שלכם אינו מופיע במערכת הינכם מועברים לרישום", "reg_intro", "no,1,1,1,No,yes,no,,,,,,,no", "001")
     session["step"] = "REG_PHONE"
     return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "reg_phone", opts_digits_confirm(10, 1, 6, allow_star=True), "003", prefix_chain="t-המספר ממנו אתם מחייגים אינו מזוהה")
 
@@ -1293,14 +1259,14 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 session["cart"] = []
                 delete_abandoned_cart(user_id=get_user_phone(known_user), phone=phone)
                 return show_welcome(session, prefix_chain="t-ההזמנה נמחקה")
-            return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, לשמירת ההזמנה עד לכניסה הבאה למערכת ההזמנות הקישו 2, למחיקת ההזמנה הקישו 3", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False), prefix_chain=err_wrong_key)
+            return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, למחיקת ההזמנה ופתיחת הזמנה חדשה הקישו 2", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False), prefix_chain=err_wrong_key)
 
         if step == "WELCOME":
             if not user_input and not session.get("entry_cart_handled"):
                 known_user = session.get("user") or find_any_user_by_phone(phone) or {}
                 if (get_abandoned_cart(user_id=get_user_phone(known_user), phone=phone) or {}).get("cart"):
                     session["step"] = "ENTRY_ABANDONED_CART_CHOICE"
-                    return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, לשמירת ההזמנה עד לכניסה הבאה למערכת ההזמנות הקישו 2, למחיקת ההזמנה הקישו 3", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False))
+                    return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, למחיקת ההזמנה ופתיחת הזמנה חדשה הקישו 2", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False))
             if not user_input or is_back:
                 return show_welcome(session)
             is_vip = normalize_phone(phone) in [normalize_phone(p) for p in ALLOWED_PHONES_WHEN_CLOSED]
@@ -1809,7 +1775,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return show_update_field_step(session, "UPD_PHONE_MENU")
             if user_input == "1":
                 session["step"] = "UPD_COMMUNITY_INPUT"
-                return yemot_read("אנא הקישו קוד קהילה חדש ולאחר מכן סולמית, לחזרה הקישו כוכבית וסולמית", "upd_comm_input", opts_digits_confirm(9, 1, 6, allow_star=True))
+                return yemot_read("אנא הקישו קוד קהילה חדש ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "upd_comm_input", opts_digits_confirm(9, 1, 6, allow_star=True))
             elif user_input == "2":
                 return show_update_field_step(session, "UPD_PASS_MENU")
             return show_update_field_step(session, "UPD_COMMUNITY_MENU", prefix_chain=err_wrong_key)
