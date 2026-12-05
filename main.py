@@ -1,4 +1,5 @@
 
+
 import os
 import re
 import json
@@ -41,12 +42,12 @@ OPEN_BRANCHES = {
 
 # רשימת מספרי טלפון שמורשים להיכנס למערכת גם כשהשלוחה סגורה (VIP)
 ALLOWED_PHONES_WHEN_CLOSED = [
-    "0501234567",
-    "0529999999"
+    "0533160009",
+    "0527123207"
 ]
 
 # 2. הגדרות שמע (True = השמעת הקלטות מערכת מתיקיית 'הודעות מערכת')
-USE_AUDIO_FILES = False
+USE_AUDIO_FILES = True
 AUDIO_FOLDER = "הודעות מערכת"
 
 # 3. השמעת כל הקטגוריות (אם קטגוריה ריקה – משמיע 096 שאין מוצרים)
@@ -122,8 +123,8 @@ STEP_PARAM_MAP = {
     "SKU_INPUT": ["sku_input", "ApiRealAnswer"],
     "PRODUCT_LIST_MENU": ["prod_list_choice", "ApiRealAnswer"],
     "PRODUCT_LOOP": ["product_choice", "ApiRealAnswer"],
+    "CONFIRM_ADD_ITEM": ["confirm_add_choice", "ApiRealAnswer"],
     "ATTR_INPUT": ["attr_input", "ApiRealAnswer"],
-    "QTY_INPUT": ["qty_input", "ApiRealAnswer"],
     "AFTER_ADD_MENU": ["after_add_choice", "ApiRealAnswer"],
     "CONFIRM_CHECKOUT_FEE": ["checkout_confirm_choice", "ApiRealAnswer"],
     "PERSONAL_AREA_MENU": ["personal_choice", "ApiRealAnswer"],
@@ -744,12 +745,6 @@ def _live_fetch_ivr_user(norm_p: str) -> Optional[dict]:
     return None
 
 def resolve_caller_session(session: dict, phone: str):
-    """
-    בדיקה מידית מהירה:
-    1. רשום באתר -> כניסה מיידית בתור מחובר.
-    2. רשום בטלפון -> יבקש סיסמה בלבד (011).
-    3. לא רשום כלל -> רישום מיד על המספר המחייג.
-    """
     if session.get("user") and session.get("orders_authenticated"):
         return
 
@@ -1049,7 +1044,6 @@ def log_transaction_to_db(session_data: dict, is_successful: bool = True):
     city = get_user_city(user)
     addr = get_user_address(user)
     
-    # תחנה מקבלת אך ורק את עיר/כתובת המשתמש או את אזור/פרטי המכירה (ללא הכיתוב 'הזמנה טלפונית')
     station = f"{city} - {addr}".strip(" -")
     if not station:
         act_sale = CACHE.get("active_sale") or {}
@@ -1077,7 +1071,6 @@ def log_transaction_to_db(session_data: dict, is_successful: bool = True):
         order_id = f"IVR{int(time.time() * 1000)}{random.randint(10, 99)}"
         session_data["active_order_id"] = order_id
 
-    # אופן התשלום מקבל את הסיווג הטלפוני
     order_row = {
         "id": order_id,
         "buyer_id": buyer_id,
@@ -1461,7 +1454,6 @@ def show_category_products_menu(session: dict, prefix_chain: str = "") -> Respon
         p for p in CACHE["products"]
         if str(p.get("category_key", "")).strip().lower() in [cat_key, cat_name]
     ]
-    # אם אין מוצרים בקטגוריה – משמיע 096 וחוזר לתפריט
     if not filtered:
         return show_categories(session, prefix_chain=audio_file("096") if USE_AUDIO_FILES else "t-לא נמצאו מוצרים בקטגוריה זו")
 
@@ -1507,12 +1499,13 @@ def play_current_product(session: dict, prefix_chain: str = "") -> Response:
             parts.extend([audio_file("059"), yemot_amount(effective_price)])
         if p_notes:
             parts.extend([audio_file("060"), f"t-{p_notes}"])
-        parts.append(audio_file("061"))
+        # שימוש בהודעה 020 המעודכנת
+        parts.append(audio_file("020"))
         return Response(content=f"read={sound_seq(*parts)}=product_choice,{options}&rate=3&tts_rate=3", media_type="text/plain; charset=utf-8")
 
     notes_str = f" הערה: {p_notes}," if p_notes else ""
     price_phrase = f"מחיר {reg_price_str} שקלים, הנחה לחברי הקהילה {effective_price} שקלים" if show_discount else f"מחיר המוצר {reg_price_str} שקלים"
-    msg = f"מוצר {p_name}, מקט {clean_tts(p_sku)}, {price_phrase},{notes_str} להוספה לסל הקישו את כמות היחידות להזמנה וסולמית לסיום, למוצר הבא הקישו סולמית בלבד, לחזרה הקישו כוכבית"
+    msg = f"מוצר {p_name}, מקט {clean_tts(p_sku)}, {price_phrase},{notes_str} להוספת המוצר לסל הקישו את כמות היחידות אותם תרצו להוסיף לסל ולסיום הקישו סולמית. למוצר הבא הקישו סולמית בלבד"
     return Response(content=f"read={sound_seq(prefix_chain, f't-{msg}')}=product_choice,{options}&rate=3&tts_rate=3", media_type="text/plain; charset=utf-8")
 
 def ask_product_attribute(session: dict, prefix_chain: str = "") -> Response:
@@ -1522,7 +1515,7 @@ def ask_product_attribute(session: dict, prefix_chain: str = "") -> Response:
     idx = session.get("attr_index", 0)
 
     if idx >= len(attrs):
-        return add_product_to_cart_final(session)
+        return show_confirm_add_item(session)
 
     attr = attrs[idx]
     attr_name = clean_tts(attr["name"])
@@ -1537,6 +1530,30 @@ def ask_product_attribute(session: dict, prefix_chain: str = "") -> Response:
         msg = f"אנא בחרו {attr_name}: {menu_text} לחזרה הקישו כוכבית"
         max_d = max(1, len(str(len(attr["options"]))))
         return yemot_read(msg, "attr_input", opts_menu(max_d, 1, 6, allow_star=True), prefix_chain=prefix_chain)
+
+def show_confirm_add_item(session: dict, prefix_chain: str = "") -> Response:
+    """השמעת 022 + כמות + 023 + 024 + סכום + 025 (לאישור 1, לביטול 2)"""
+    products = session.get("filtered_products", [])
+    p = products[session.get("product_index", 0)]
+    qty = session.get("pending_qty", 1)
+    effective_price = get_product_price_for_user(p, session.get("user"))
+    item_total = qty * float(effective_price)
+    session["step"] = "CONFIRM_ADD_ITEM"
+
+    if USE_AUDIO_FILES:
+        chain = sound_seq(
+            prefix_chain,
+            audio_file("022"),
+            yemot_num(qty),
+            audio_file("023"),
+            audio_file("024"),
+            yemot_amount(item_total),
+            audio_file("025")
+        )
+        return yemot_read_chain(chain, "confirm_add_choice", opts_menu(1, 1, 6, allow_star=True))
+
+    msg = f"נבחרו {qty} מוצרים, המחיר הכולל הינו {format_price(item_total)} שקלים. לאישור הקישו 1 לביטול הקישו 2"
+    return yemot_read(msg, "confirm_add_choice", opts_menu(1, 1, 6, allow_star=True), prefix_chain=prefix_chain)
 
 def add_product_to_cart_final(session: dict) -> Response:
     products = session.get("filtered_products", [])
@@ -1562,10 +1579,10 @@ def add_product_to_cart_final(session: dict) -> Response:
 
     session["step"] = "AFTER_ADD_MENU"
     if USE_AUDIO_FILES:
-        chain = sound_seq(audio_file("062"), yemot_num(qty), audio_file("063"), yemot_num(item_total), audio_file("064"))
-        return yemot_read_chain(chain, "after_add_choice", opts_menu(1, 1, 5))
+        # הודעה 064: "שקלים. למוצר הבא הקישו 1, לחזרה לתפריט הקישו 2, למעבר לתשלום הקישו 9"
+        return yemot_read("", "after_add_choice", opts_menu(1, 1, 5), file_num="064")
 
-    msg = f"נבחרו {qty} מוצרים, סהכ לתשלום {format_price(item_total)} שקלים. למוצר הבא הקישו 1, לחזרה לתפריט הקישו 2, למעבר לתשלום הקישו 9"
+    msg = "המוצר נוסף לסל. למוצר הבא הקישו 1, לחזרה לתפריט הקישו 2, למעבר לתשלום הקישו 9"
     return yemot_read(msg, "after_add_choice", opts_menu(1, 1, 5))
 
 def initiate_checkout(session: dict, prefix_chain: str = "") -> Response:
@@ -1784,9 +1801,8 @@ def start_registration_on_caller(session: dict, caller_phone: str, return_to: st
     if norm_p and norm_p.isdigit() and len(norm_p) >= 9:
         session["reg_data"]["phone"] = norm_p
         session["step"] = "REG_NAME"
-        notice = "t-אינכם רשומים במערכת החשבון החדש יירשם על מספר הטלפון שממנו הינכם מחייגים"
-        log_step(session.get("call_id", ""), caller_phone, "REG_AUTO_PHONE", norm_p, "רישום מיד על המספר המחייג")
-        return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True, prefix_chain=notice)
+        log_step(session.get("call_id", ""), caller_phone, "REG_AUTO_PHONE", norm_p, "השמעת 001 ומעבר ישיר להקלטת שם 004")
+        return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True, prefix_chain=audio_file("001") if USE_AUDIO_FILES else "t-מספר הטלפון שלכם אינו מופיע במערכת הינכם מועברים לרישום")
 
     session["step"] = "REG_PHONE"
     return yemot_read("אנא הקישו את מספר הטלפון שלכם ולסיום הקישו סולמית", "reg_phone", opts_digits_confirm(10, 1, 6, allow_star=True), "003", prefix_chain=audio_file("091") if USE_AUDIO_FILES else "t-המספר ממנו אתם מחייגים אינו מזוהה")
@@ -1795,7 +1811,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
     session["auth_target"] = target
     resolve_caller_session(session, phone)
 
-    # 1. רשום באתר -> מחובר אוטומטית מיד!
     if session.get("orders_authenticated") and session.get("user"):
         if target == "PERSONAL_UPDATE":
             return show_update_field_step(session, "UPD_NAME_MENU")
@@ -1803,7 +1818,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
             return show_tx_history_list(session)
         return check_abandoned_cart_or_proceed(session)
 
-    # 2. רשום בטלפון -> סיסמה בלבד (011)
     ivr_u = session.get("pending_login_user")
     if ivr_u:
         saved_pass = get_user_password(ivr_u)
@@ -1813,7 +1827,6 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
         session["step"] = "LOGIN_PASS"
         return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
 
-    # 3. לא רשום -> רישום מיד על המספר המחייג
     reg_ret = "PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"
     return start_registration_on_caller(session, phone, return_to=reg_ret)
 
@@ -1913,9 +1926,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         resolve_caller_session(session, phone)
         step = session["step"]
 
-        # ---------------------------------------------------------
-        # בדיקת חזרה מסליקת אשראי (הצלחה או שגיאה)
-        # ---------------------------------------------------------
+        # בדיקת חזרה מסליקת אשראי
         cc_status = params.get("credit_card_status") or params.get("credit_card_success")
         if cc_status is not None:
             status_clean = str(cc_status).strip().upper()
@@ -1925,11 +1936,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 u = session.get("user") or {}
                 uid = get_user_phone(u) or phone
                 delete_abandoned_cart(user_id=uid, phone=phone)
-                # עדכון סטטוס סופי של ההזמנה ב-orders ל'נקלטה במערכת'
                 log_transaction_to_db(session, is_successful=True)
                 return yemot_msg("תשלומכם נקלט בהצלחה במערכת, תודה ולהתראות!", extra_params="go_to_folder=hangup")
             else:
-                # שגיאה / סירוב באשראי -> לא מוציא מההזמנה! מחזיר מיד לתשלום כשהסל מלא
                 err_code = params.get("credit_card_error") or params.get("credit_card_message") or "סירוב"
                 log_step(call_id, phone, "CREDIT_CARD_ERROR", str(err_code), "הסליקה נכשלה/סורבה -> חוזר לתשלום בלי לאבד את הסל")
                 return initiate_checkout(session, prefix_chain="t-התשלום לא אושר או שחלה שגיאה בפרטי הכרטיס אנא נסו שוב")
@@ -2177,7 +2186,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             return check_abandoned_cart_or_proceed(session)
 
         # ---------------------------------------------------------
-        # תהליך רישום טלפוני (אוטומטי על המספר המחייג)
+        # תהליך רישום טלפוני (הודעה 001 ולאחריה הקלטת שם 004)
         # ---------------------------------------------------------
         elif step == "REG_PHONE":
             if is_back:
@@ -2424,6 +2433,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if is_back:
                 return show_category_products_menu(session)
 
+            # סולמית בלבד או טיימאאוט עוברים למוצר הבא
             if user_input in ["NEXT", "None", "", "ok"]:
                 products = session.get("filtered_products", [])
                 session["product_index"] = (session.get("product_index", 0) + 1) % len(products)
@@ -2446,10 +2456,21 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                     session["selected_attrs"] = {}
                     return ask_product_attribute(session)
                 else:
-                    return add_product_to_cart_final(session)
+                    # מעבר להשמעת אישור הכמות והמחיר (022-025)
+                    return show_confirm_add_item(session)
 
             except ValueError:
                 return play_current_product(session, prefix_chain=err_wrong_key)
+
+        elif step == "CONFIRM_ADD_ITEM":
+            if is_back or user_input == "2":
+                # בביטול (2) חוזר שלב אחד אחורה למוצר
+                log_step(call_id, phone, step, user_input, "ביטול אישור פריט -> חזרה למוצר")
+                return play_current_product(session)
+            if user_input == "1":
+                log_step(call_id, phone, step, "1", "אישור פריט -> הוספה לסל")
+                return add_product_to_cart_final(session)
+            return show_confirm_add_item(session, prefix_chain=err_wrong_key)
 
         elif step == "ATTR_INPUT":
             products = session.get("filtered_products", [])
@@ -2499,7 +2520,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             elif user_input == "2":
                 return show_category_products_menu(session)
             else:
-                return yemot_read("למוצר הבא הקישו 1, לחזרה לתפריט הקישו 2, למעבר לתשלום הקישו 9", "after_add_choice", opts_menu(1, 1, 5), prefix_chain=err_wrong_key)
+                return yemot_read("למוצר הבא הקישו 1, לחזרה לתפריט הקישו 2, למעבר לתשלום הקישו 9", "after_add_choice", opts_menu(1, 1, 5), file_num="064", prefix_chain=err_wrong_key)
 
         elif step == "CONFIRM_CHECKOUT_FEE":
             if is_back or user_input == "2":
