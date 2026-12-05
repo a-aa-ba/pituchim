@@ -1,5 +1,3 @@
-
-
 import os
 import re
 import json
@@ -1956,4 +1954,3 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
     except Exception as e:
         print(f"[CRITICAL ERROR] {e}\n{traceback.format_exc()}", flush=True)
         return show_welcome(SESSIONS.get(call_id, {}), prefix_chain="t-אירעה שגיאה זמנית")
-
