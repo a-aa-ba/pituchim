@@ -337,10 +337,6 @@ def opts_digits_confirm(max_d: int, min_d: int = 1, sec: int = 6, allow_star: bo
     block_star = "no" if allow_star else "yes"
     return f"no,{max_d},{min_d},{sec},Digits,{block_star},no"
 
-def opts_digits_no_confirm(max_d: int, min_d: int = 1, sec: int = 6, allow_star: bool = True) -> str:
-    block_star = "no" if allow_star else "yes"
-    return f"no,{max_d},{min_d},{sec},Digits,{block_star},no"
-
 def yemot_resp(content: str) -> Response:
     print(f"[YEMOT OUT] {content}", flush=True)
     return Response(content=content, media_type="text/plain; charset=utf-8")
@@ -467,12 +463,19 @@ def _save_json_file(path: str, data: dict):
     except Exception:
         pass
 
+def _cart_keys(user_id: str = "", phone: str = "") -> List[str]:
+    candidates = [
+        f"uid:{normalize_phone(user_id) or user_id}" if user_id else "",
+        f"ph:{normalize_phone(phone) or phone}" if phone else ""
+    ]
+    return [k for k in dict.fromkeys(candidates) if k]
+
 def save_abandoned_cart(user_id: str, phone: str, cart: list, user: Optional[dict]):
     if not cart:
         return
     record = {"cart": list(cart), "user_id": str(user_id or ""), "phone": str(phone or ""), "user": user, "updated_at": datetime.now().timestamp()}
     disk = _load_json_file(SAVED_CARTS_FILE)
-    db_rows, keys_to_save = [], {k for k in [f"uid:{normalize_phone(user_id) or user_id}" if user_id else "", f"ph:{normalize_phone(phone) or phone}" if phone else ""] if k}
+    db_rows, keys_to_save = [], _cart_keys(user_id, phone)
     for k in keys_to_save:
         SAVED_CARTS[k], disk[k] = record, record
         db_rows.append({"cart_key": k, "user_id": str(user_id or ""), "phone": str(phone or ""), "cart": list(cart), "updated_at": datetime.utcnow().isoformat()})
@@ -481,7 +484,7 @@ def save_abandoned_cart(user_id: str, phone: str, cart: list, user: Optional[dic
         sb_insert("ivr_abandoned_carts", db_rows, upsert=True, on_conflict="cart_key")
 
 def get_abandoned_cart(user_id: str = "", phone: str = "") -> Optional[dict]:
-    keys = [k for k in dict.fromkeys([f"uid:{normalize_phone(user_id) or user_id}" if user_id else "", f"ph:{normalize_phone(phone) or phone}" if phone else ""]) if k]
+    keys = _cart_keys(user_id, phone)
     for k in keys:
         if SAVED_CARTS.get(k) and SAVED_CARTS[k].get("cart"):
             return SAVED_CARTS[k]
@@ -501,7 +504,7 @@ def get_abandoned_cart(user_id: str = "", phone: str = "") -> Optional[dict]:
 
 def delete_abandoned_cart(user_id: str = "", phone: str = ""):
     disk = _load_json_file(SAVED_CARTS_FILE)
-    keys_to_remove = {k for k in [f"uid:{normalize_phone(user_id) or user_id}" if user_id else "", f"ph:{normalize_phone(phone) or phone}" if phone else ""] if k}
+    keys_to_remove = _cart_keys(user_id, phone)
     for k in keys_to_remove:
         SAVED_CARTS.pop(k, None)
         disk.pop(k, None)
@@ -621,6 +624,10 @@ def sync_user_in_cache(user_obj: dict):
     norm_p = normalize_phone(get_user_phone(user_obj))
     if norm_p:
         CACHE["users"][norm_p] = user_obj
+
+def save_updated_user(user: dict, background_tasks: BackgroundTasks):
+    sync_user_in_cache(user)
+    background_tasks.add_task(update_user_in_db, dict(user))
 
 def find_any_user_by_phone(phone_val: str) -> Optional[dict]:
     norm_p = normalize_phone(phone_val)
@@ -902,9 +909,63 @@ async def otp_play_endpoint(request: Request):
     return yemot_resp(f"id_list_message=t-{clean_tts(msg)}&go_to_folder=hangup")
 
 # -------------------------------------------------------------------
-# שלבי השיחה ומסכים
+# שלבי השיחה ומסכים + עזרי תפריטים חוזרים
 # -------------------------------------------------------------------
 WELCOME_TEXT = "שלום וברוכים הבאים למערכת המכירות שעל ידי איגוד עמלי תורה בארץ הקודש. להודעות ועידכונים הקישו 1, לכניסה למערכת ההזמנות הקישו 2, לאזור האישי הקישו 3, לרישום לקבלת צינתוקים כשעולה הודעה חדשה הקישו 4, להשארת הודעה להנהלה הקישו 5"
+
+def prompt_login_pass(session: dict) -> Response:
+    session["step"] = "LOGIN_PASS"
+    return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
+
+def prompt_forgot_new_pass(session: dict) -> Response:
+    session["step"] = "FORGOT_NEW_PASS"
+    return yemot_read("טרם הוגדרה סיסמא לחשבונך. אנא בחרו סיסמא חדשה בת 6 עד 10 ספרות ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "forgot_new_pass", opts_digits_confirm(10, 1, 6, allow_star=True))
+
+def prompt_record_name(session: dict, target_step: str, var_name: str, retry: bool = False) -> Response:
+    session["step"] = target_step
+    if retry:
+        return yemot_read_record("לא הצלחנו לפענח את ההקלטה, אנא אמרו שוב בקול ברור את שמכם המלא ולאחר מכן הקישו סולמית", var_name, "", skip_menu=True)
+    return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", var_name, "", "004", skip_menu=True)
+
+def prompt_record_address(session: dict, target_step: str, var_name: str, retry: bool = False) -> Response:
+    session["step"] = target_step
+    if retry:
+        return yemot_read_record("לא הצלחנו לפענח את ההקלטה, אנא אמרו שוב בקול ברור את הרחוב ומספר הבית ללא שם העיר ולאחר מכן הקישו סולמית", var_name, "", skip_menu=True)
+    return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", var_name, "", "006", skip_menu=True)
+
+def prompt_reg_community_choice(session: dict, prefix_chain: str = "") -> Response:
+    session["step"] = "REG_COMMUNITY_CHOICE"
+    return yemot_read("להקשת קוד הקהילה שלכם הקישו 1 להמשך ללא הקשת קוד קהילה הקישו 2", "reg_community_choice", opts_menu(), "007", prefix_chain=prefix_chain)
+
+def prompt_sku_input(session: dict) -> Response:
+    session["step"] = "SKU_INPUT"
+    return yemot_read("אנא הקישו את מספר המקט בן 4 ספרות ולסיום הקישו סולמית. לחזרה לתפריט הקישו כוכבית וסולמית", "sku_input", opts_digits_confirm(4, 1, 6, allow_star=True))
+
+def prompt_abandoned_cart_entry(session: dict, prefix_chain: str = "") -> Response:
+    session["step"] = "ENTRY_ABANDONED_CART_CHOICE"
+    return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, למחיקת ההזמנה ופתיחת הזמנה חדשה הקישו 2", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False), prefix_chain=prefix_chain)
+
+def prompt_gabai_flow(session: dict, user: Optional[dict], caller_phone: str) -> Response:
+    if user:
+        session["user"] = user
+        if is_user_personal_tzintuk(user):
+            session["step"] = "GABAI_RECORD_MSG"
+            return yemot_read_record("לאחר הצליל אנא השאירו את ההודעה להנהלה בקול ברור.", "gabai_msg", "/5", skip_menu=False)
+        session["step"] = "GABAI_TZINTUK_PROMPT"
+        return yemot_read("שימו לב, אינכם רשומים באזור האישי לקבלת צינתוק בעת קבלת תשובה. לרישום לקבלת צינתוק הקישו 1, להמשך השארת ההודעה להנהלה הקישו 2, לחזרה הקישו כוכבית", "gabai_tzintuk_choice", opts_menu())
+    if normalize_phone(caller_phone):
+        session["step"] = "GABAI_TZINTUK_PROMPT"
+        return yemot_read("אינכם מזוהים כרשומים לקבלת צינתוק. לרישום לצינתוק הקישו 1, להשארת הודעה לגבאי הקישו 2", "gabai_tzintuk_choice", opts_menu())
+    session["step"] = "GABAI_AUTH_PHONE"
+    return yemot_read("להשארת הודעה לגבאי אנא הקישו את מספר הטלפון שלכם לצורך הזיהוי שלכם", "gabai_auth_phone", opts_digits_confirm(10, 1, 6, allow_star=True))
+
+def redirect_after_auth(session: dict, prefix_chain: str = "") -> Response:
+    target = session.get("auth_target", "MAIN_MENU")
+    if target == "PERSONAL_UPDATE":
+        return show_update_field_step(session, "UPD_NAME_MENU", prefix_chain=prefix_chain)
+    if target == "TX_HISTORY":
+        return show_tx_history_list(session, prefix_chain=prefix_chain)
+    return check_abandoned_cart_or_proceed(session)
 
 def show_welcome(session: dict, prefix_chain: str = "", return_to_root: bool = False) -> Response:
     session["step"] = "WELCOME"
@@ -916,8 +977,7 @@ def show_cities_menu(session: dict, target_step: str, var_name: str, prefix_chai
     cities = CACHE["cities"]
     if not cities:
         if target_step == "REG_CITY":
-            session["step"] = "REG_ADDRESS"
-            return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "reg_address", "", "006", skip_menu=True)
+            return prompt_record_address(session, "REG_ADDRESS", "reg_address")
         return show_update_field_step(session, "UPD_ADDR_MENU", prefix_chain="t-לא הוגדרו ערים ברשימה")
 
     max_d = max(1, len(str(len(cities))))
@@ -1029,7 +1089,7 @@ def ask_product_attribute(session: dict, prefix_chain: str = "") -> Response:
     attr_name = clean_tts(attr["name"])
     session["step"] = "ATTR_INPUT"
     if attr["is_numeric"]:
-        return yemot_read(f"אנא הקישו את ה{attr_name} הרצויה ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "attr_input", opts_digits_no_confirm(max(attr["max_len"], 3), 1, allow_star=True), prefix_chain=prefix_chain)
+        return yemot_read(f"אנא הקישו את ה{attr_name} הרצויה ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "attr_input", opts_digits_confirm(max(attr["max_len"], 3), 1, allow_star=True), prefix_chain=prefix_chain)
     menu_text = "".join([f"ל{opt} הקישו {i}, " for i, opt in enumerate(attr["options"], 1)])
     return yemot_read(f"אנא בחרו {attr_name}: {menu_text} לחזרה הקישו כוכבית", "attr_input", opts_menu(max(1, len(str(len(attr["options"])))), 1, 6, allow_star=True), prefix_chain=prefix_chain)
 
@@ -1191,18 +1251,12 @@ def authenticate_or_register_caller(session: dict, phone: str, target: str, back
     session["auth_target"] = target
     resolve_caller_session(session, phone)
     if session.get("orders_authenticated") and session.get("user"):
-        if target == "PERSONAL_UPDATE":
-            return show_update_field_step(session, "UPD_NAME_MENU")
-        if target == "TX_HISTORY":
-            return show_tx_history_list(session)
-        return check_abandoned_cart_or_proceed(session)
+        return redirect_after_auth(session)
     ivr_u = session.get("pending_login_user")
     if ivr_u:
         if not get_user_password(ivr_u):
-            session["step"] = "FORGOT_NEW_PASS"
-            return yemot_read("טרם הוגדרה סיסמא לחשבונך. אנא בחרו סיסמא חדשה בת 6 עד 10 ספרות ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "forgot_new_pass", opts_digits_confirm(10, 1, 6, allow_star=True))
-        session["step"] = "LOGIN_PASS"
-        return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
+            return prompt_forgot_new_pass(session)
+        return prompt_login_pass(session)
     return start_registration_on_caller(session, phone, return_to=("PERSONAL_AREA_MENU" if target in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"))
 
 def start_forgot_password(session: dict, background_tasks: BackgroundTasks) -> Response:
@@ -1278,7 +1332,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         print(f"[REQ ext={api_ext or '/'} ep={'D' if from_tzintuk_endpoint else '/'}] שיחה:{str(call_id)[-6:]} | טל:{phone} | שלב={step}", flush=True)
 
         is_awaiting_c = step in ["REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]
-        if is_awaiting_c or (from_tzintuk_endpoint and "reg_password" not in params and "reg_end_choice" not in params and step in ["WELCOME", "REG_RETURN_FROM_TZINTUK", "UPD_RETURN_FROM_TZINTUK", "GABAI_RETURN_FROM_TZINTUK"]):
+        if is_awaiting_c or (from_tzintuk_endpoint and step == "WELCOME" and "reg_password" not in params and "reg_end_choice" not in params):
             pending_c = pop_pending_tzintuk(call_id, phone)
             rtype = (pending_c or {}).get("return_type") or ("UPD" if step == "UPD_RETURN_FROM_TZINTUK" else ("GABAI" if step == "GABAI_RETURN_FROM_TZINTUK" else "REG"))
             if rtype == "REG":
@@ -1333,14 +1387,13 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 session["cart"] = []
                 delete_abandoned_cart(user_id=get_user_phone(known_user), phone=phone)
                 return show_welcome(session, prefix_chain="t-ההזמנה נמחקה")
-            return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, למחיקת ההזמנה ופתיחת הזמנה חדשה הקישו 2", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False), prefix_chain=err_wrong_key)
+            return prompt_abandoned_cart_entry(session, prefix_chain=err_wrong_key)
 
         if step == "WELCOME":
             if not user_input and not session.get("entry_cart_handled"):
                 known_user = session.get("user") or find_any_user_by_phone(phone) or {}
                 if (get_abandoned_cart(user_id=get_user_phone(known_user), phone=phone) or {}).get("cart"):
-                    session["step"] = "ENTRY_ABANDONED_CART_CHOICE"
-                    return yemot_read("המערכת מזהה כי ישנה עיסקה פעילה במערכת שעדיין לא הושלמה. למעבר להמשך ההזמנה הקישו 1, למחיקת ההזמנה ופתיחת הזמנה חדשה הקישו 2", "entry_cart_choice", opts_menu(1, 1, 5, allow_star=False))
+                    return prompt_abandoned_cart_entry(session)
             if not user_input or is_back:
                 return show_welcome(session)
             is_vip = normalize_phone(phone) in [normalize_phone(p) for p in ALLOWED_PHONES_WHEN_CLOSED]
@@ -1356,25 +1409,13 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return yemot_resp("go_to_folder=/4")
             elif user_input == "5":
                 user = session.get("user") or session.get("pending_login_user") or find_any_user_by_phone(phone)
-                if user:
-                    session["user"] = user
-                    if is_user_personal_tzintuk(user):
-                        session["step"] = "GABAI_RECORD_MSG"
-                        return yemot_read_record("לאחר הצליל אנא השאירו את ההודעה להנהלה בקול ברור.", "gabai_msg", "/5", skip_menu=False)
-                    session["step"] = "GABAI_TZINTUK_PROMPT"
-                    return yemot_read("שימו לב, אינכם רשומים באזור האישי לקבלת צינתוק בעת קבלת תשובה. לרישום לקבלת צינתוק הקישו 1, להמשך השארת ההודעה להנהלה הקישו 2, לחזרה הקישו כוכבית", "gabai_tzintuk_choice", opts_menu())
-                if normalize_phone(phone):
-                    session["step"] = "GABAI_TZINTUK_PROMPT"
-                    return yemot_read("אינכם מזוהים כרשומים לקבלת צינתוק. לרישום לצינתוק הקישו 1, להשארת הודעה לגבאי הקישו 2", "gabai_tzintuk_choice", opts_menu())
-                session["step"] = "GABAI_AUTH_PHONE"
-                return yemot_read("להשארת הודעה לגבאי אנא הקישו את מספר הטלפון שלכם לצורך הזיהוי שלכם", "gabai_auth_phone", opts_digits_confirm(10, 1, 6, allow_star=True))
+                return prompt_gabai_flow(session, user, phone)
             return show_welcome(session, prefix_chain=err_wrong_key)
 
         elif step == "REG_INTRO":
             if is_back:
-                return show_personal_area_menu(session) if session.get("reg_return_to"] == "PERSONAL_AREA_MENU" else show_welcome(session, return_to_root=from_tzintuk_endpoint)
-            session["step"] = "REG_NAME"
-            return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
+                return show_personal_area_menu(session) if session.get("reg_return_to") == "PERSONAL_AREA_MENU" else show_welcome(session, return_to_root=from_tzintuk_endpoint)
+            return prompt_record_name(session, "REG_NAME", "reg_name")
 
         elif step == "LOGIN_PHONE":
             if is_back:
@@ -1386,10 +1427,8 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if found_user:
                 session["pending_login_user"] = found_user
                 if not get_user_password(found_user):
-                    session["step"] = "FORGOT_NEW_PASS"
-                    return yemot_read("טרם הוגדרה סיסמא לחשבונך. אנא בחרו סיסמא חדשה בת 6 עד 10 ספרות ולאחר מכן הקישו סולמית, לחזרה הקישו כוכבית וסולמית", "forgot_new_pass", opts_digits_confirm(10, 1, 6, allow_star=True))
-                session["step"] = "LOGIN_PASS"
-                return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
+                    return prompt_forgot_new_pass(session)
+                return prompt_login_pass(session)
             return start_registration_on_caller(session, norm_inp, return_to=("PERSONAL_AREA_MENU" if session.get("auth_target") in ["PERSONAL_UPDATE", "TX_HISTORY"] else "MAIN_MENU"))
 
         elif step == "LOGIN_PASS":
@@ -1400,12 +1439,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return authenticate_or_register_caller(session, phone, session.get("auth_target", "MAIN_MENU"), background_tasks)
             if user_input == get_user_password(user):
                 session["user"], session["orders_authenticated"], session["pending_login_user"] = user, True, None
-                target = session.get("auth_target", "MAIN_MENU")
-                if target == "PERSONAL_UPDATE":
-                    return show_update_field_step(session, "UPD_NAME_MENU")
-                elif target == "TX_HISTORY":
-                    return show_tx_history_list(session)
-                return check_abandoned_cart_or_proceed(session)
+                return redirect_after_auth(session)
             session["step"] = "LOGIN_WRONG_PASS"
             return yemot_read("הסיסמא שהוקשה שגויה. לניסיון הקשה נוסף הקישו 1, לאיפוס הקישו 2, לחזרה הקישו כוכבית", "wrong_pass_choice", opts_menu())
 
@@ -1413,16 +1447,14 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if is_back:
                 return show_personal_area_menu(session) if session.get("auth_target") in ["PERSONAL_UPDATE", "TX_HISTORY"] else show_welcome(session, return_to_root=from_tzintuk_endpoint)
             if user_input == "1":
-                session["step"] = "LOGIN_PASS"
-                return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
+                return prompt_login_pass(session)
             if user_input == "2":
                 return start_forgot_password(session, background_tasks)
             return yemot_read("הסיסמא שהוקשה שגויה. לניסיון הקשה נוסף הקישו 1, לאיפוס הקישו 2, לחזרה הקישו כוכבית", "wrong_pass_choice", opts_menu(), prefix_chain=err_wrong_key)
 
         elif step == "FORGOT_OTP_INPUT":
             if is_back:
-                session["step"] = "LOGIN_PASS"
-                return yemot_read("אנא הקישו את הקוד שלכם ולסיום הקישו סולמית. באם שכחתם את הסיסמא הקישו כוכבית וסולמית", "login_pass", opts_digits_confirm(10, 1, 6, allow_star=True), "011")
+                return prompt_login_pass(session)
             if user_input == "2":
                 return start_forgot_password(session, background_tasks)
             expected = session.get("forgot_otp", "")
@@ -1439,15 +1471,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             user = session.get("pending_login_user") or session.get("user")
             if user:
                 user["ivr_password"] = user_input
-                sync_user_in_cache(user)
                 session["user"], session["orders_authenticated"], session["pending_login_user"] = user, True, None
-                background_tasks.add_task(update_user_in_db, dict(user))
-            target = session.get("auth_target", "MAIN_MENU")
-            if target == "PERSONAL_UPDATE":
-                return show_update_field_step(session, "UPD_NAME_MENU", prefix_chain="t-הסיסמא עודכנה בהצלחה")
-            elif target == "TX_HISTORY":
-                return show_tx_history_list(session, prefix_chain="t-הסיסמא עודכנה בהצלחה")
-            return check_abandoned_cart_or_proceed(session)
+                save_updated_user(user, background_tasks)
+            return redirect_after_auth(session, prefix_chain="t-הסיסמא עודכנה בהצלחה")
 
         elif step == "REG_PHONE":
             if is_back:
@@ -1458,15 +1484,14 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if find_any_user_by_phone(norm_inp):
                 return yemot_read("מספר טלפון זה כבר רשום במערכת, אנא הקישו מספר אחר", "reg_phone", opts_digits_confirm(10, 1, 6, allow_star=True))
             session["reg_data"]["phone"] = norm_inp
-            session["step"] = "REG_NAME"
-            return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
+            return prompt_record_name(session, "REG_NAME", "reg_name")
 
         elif step == "REG_NAME":
             if not raw_user_input:
-                return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
+                return prompt_record_name(session, "REG_NAME", "reg_name")
             transcribed_text = transcribe_audio_file_from_yemot(raw_user_input, token)
             if not transcribed_text:
-                return yemot_read_record("לא הצלחנו לפענח את ההקלטה, אנא אמרו שוב בקול ברור את שמכם המלא ולאחר מכן הקישו סולמית", "reg_name", "", skip_menu=True)
+                return prompt_record_name(session, "REG_NAME", "reg_name", retry=True)
             session["reg_data"]["temp_name"] = transcribed_text
             session["step"] = "REG_NAME_CONFIRM"
             return yemot_read(f"השם שנקלט הוא {clean_tts(transcribed_text)}. לאישור הקישו 1, להקלטה מחדש הקישו 2, לחזרה הקישו כוכבית", "reg_name_confirm_choice", opts_menu())
@@ -1478,31 +1503,28 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 session["reg_data"]["first_name"] = session["reg_data"].get("temp_name", "")
                 return show_cities_menu(session, "REG_CITY", "reg_city")
             elif user_input == "2":
-                session["step"] = "REG_NAME"
-                return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
+                return prompt_record_name(session, "REG_NAME", "reg_name")
             return yemot_read(f"הקשה שגויה. השם שנקלט הוא {clean_tts(session['reg_data'].get('temp_name', ''))}. לאישור הקישו 1, להקלטה מחדש הקישו 2, לחזרה הקישו כוכבית", "reg_name_confirm_choice", opts_menu())
 
         elif step == "REG_CITY":
             if is_back:
-                session["step"] = "REG_NAME"
-                return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "reg_name", "", "004", skip_menu=True)
+                return prompt_record_name(session, "REG_NAME", "reg_name")
             cities = CACHE["cities"]
             try:
                 idx = int(user_input) - 1
                 if 0 <= idx < len(cities):
                     session["reg_data"]["city"] = cities[idx]["city_name"]
-                    session["step"] = "REG_ADDRESS"
-                    return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "reg_address", "", "006", skip_menu=True)
+                    return prompt_record_address(session, "REG_ADDRESS", "reg_address")
                 return show_cities_menu(session, "REG_CITY", "reg_city", prefix_chain=err_wrong_key)
             except ValueError:
                 return show_cities_menu(session, "REG_CITY", "reg_city", prefix_chain=err_wrong_key)
 
         elif step == "REG_ADDRESS":
             if not raw_user_input:
-                return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "reg_address", "", "006", skip_menu=True)
+                return prompt_record_address(session, "REG_ADDRESS", "reg_address")
             transcribed_text = transcribe_audio_file_from_yemot(raw_user_input, token)
             if not transcribed_text:
-                return yemot_read_record("לא הצלחנו לפענח את ההקלטה, אנא אמרו שוב בקול ברור את הרחוב ומספר הבית ללא שם העיר ולאחר מכן הקישו סולמית", "reg_address", "", skip_menu=True)
+                return prompt_record_address(session, "REG_ADDRESS", "reg_address", retry=True)
             session["reg_data"]["temp_address"] = transcribed_text
             session["step"] = "REG_ADDRESS_CONFIRM"
             return yemot_read(f"הכתובת שנקלטה היא {clean_tts(transcribed_text)}. לאישור הקישו 1, להקלטה מחדש הקישו 2, לחזרה הקישו כוכבית", "reg_address_confirm_choice", opts_menu())
@@ -1512,29 +1534,25 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return show_cities_menu(session, "REG_CITY", "reg_city")
             if user_input == "1":
                 session["reg_data"]["address"] = session["reg_data"].get("temp_address", "")
-                session["step"] = "REG_COMMUNITY_CHOICE"
-                return yemot_read("להקשת קוד הקהילה שלכם הקישו 1 להמשך ללא הקשת קוד קהילה הקישו 2", "reg_community_choice", opts_menu(), "007")
+                return prompt_reg_community_choice(session)
             elif user_input == "2":
-                session["step"] = "REG_ADDRESS"
-                return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "reg_address", "", "006", skip_menu=True)
+                return prompt_record_address(session, "REG_ADDRESS", "reg_address")
             return yemot_read(f"הקשה שגויה. הכתובת שנקלטה היא {clean_tts(session['reg_data'].get('temp_address', ''))}. לאישור הקישו 1, להקלטה מחדש הקישו 2, לחזרה הקישו כוכבית", "reg_address_confirm_choice", opts_menu())
 
         elif step == "REG_COMMUNITY_CHOICE":
             if is_back:
-                session["step"] = "REG_ADDRESS"
-                return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "reg_address", "", "006", skip_menu=True)
+                return prompt_record_address(session, "REG_ADDRESS", "reg_address")
             if user_input == "1":
                 session["step"] = "REG_COMMUNITY_CODE"
                 return yemot_read("אנא הקישו את קוד הקהילה שלכם ולסיום הקישו סולמית. לדילוג הקישו כוכבית וסולמית", "reg_community_code", opts_digits_confirm(9, 1, 6, allow_star=True))
             elif user_input == "2":
                 session["reg_data"]["community_code"] = ""
                 return redirect_to_tzintuk_c(session, call_id, phone, "REG", request)
-            return yemot_read("להקשת קוד הקהילה שלכם הקישו 1 להמשך ללא הקשת קוד קהילה הקישו 2", "reg_community_choice", opts_menu(), "007", prefix_chain=err_wrong_key)
+            return prompt_reg_community_choice(session, prefix_chain=err_wrong_key)
 
         elif step == "REG_COMMUNITY_CODE":
             if is_back:
-                session["step"] = "REG_COMMUNITY_CHOICE"
-                return yemot_read("להקשת קוד הקהילה שלכם הקישו 1 להמשך ללא הקשת קוד קהילה הקישו 2", "reg_community_choice", opts_menu(), "007")
+                return prompt_reg_community_choice(session)
             if not validate_community_code(user_input)[0]:
                 return yemot_read("קוד הקהילה שהוקש אינו מוגדר או שאינו משויך לקהילה פעילה במערכת. אנא הקישו קוד תקין ולאחר מכן סולמית, או הקישו כוכבית וסולמית לדילוג וחזרה", "reg_community_code", opts_digits_confirm(9, 1, 6, allow_star=True))
             session["reg_data"]["community_code"] = normalize_code(user_input)
@@ -1542,8 +1560,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
 
         elif step == "REG_PASSWORD":
             if is_back:
-                session["step"] = "REG_COMMUNITY_CHOICE"
-                return yemot_read("להקשת קוד הקהילה שלכם הקישו 1 להמשך ללא הקשת קוד קהילה הקישו 2", "reg_community_choice", opts_menu(), "007")
+                return prompt_reg_community_choice(session)
             if not user_input or not user_input.isdigit() or len(user_input) != 6:
                 return yemot_read("הקוד חייב להיות בן 6 ספרות בלבד, אנא הקישו שוב ולאחר מכן סולמית", "reg_password", opts_digits_confirm(6, 1, 6, allow_star=True))
 
@@ -1595,8 +1612,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if user_input == "9":
                 return initiate_checkout(session)
             if user_input == "0":
-                session["step"] = "SKU_INPUT"
-                return yemot_read("אנא הקישו את מספר המקט בן 4 ספרות ולסיום הקישו סולמית. לחזרה לתפריט הקישו כוכבית וסולמית", "sku_input", opts_digits_confirm(4, 1, 6, allow_star=True))
+                return prompt_sku_input(session)
             cats = CACHE["categories"]
             try:
                 choice_idx = int(user_input) - 1
@@ -1624,8 +1640,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if user_input == "9":
                 return initiate_checkout(session)
             if user_input == "0":
-                session["step"] = "SKU_INPUT"
-                return yemot_read("אנא הקישו את מספר המקט בן 4 ספרות ולסיום הקישו סולמית. לחזרה לתפריט הקישו כוכבית וסולמית", "sku_input", opts_digits_confirm(4, 1, 6, allow_star=True))
+                return prompt_sku_input(session)
             products = session.get("filtered_products", [])
             try:
                 choice_idx = int(user_input) - 1
@@ -1730,8 +1745,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if is_back:
                 return show_personal_area_menu(session)
             if user_input == "1":
-                session["step"] = "UPD_NAME_REC"
-                return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "upd_name_rec", "", "004", skip_menu=True)
+                return prompt_record_name(session, "UPD_NAME_REC", "upd_name_rec")
             elif user_input == "2":
                 return show_update_field_step(session, "UPD_CITY_MENU")
             return show_update_field_step(session, "UPD_NAME_MENU", prefix_chain=err_wrong_key)
@@ -1739,7 +1753,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         elif step == "UPD_NAME_REC":
             text = transcribe_audio_file_from_yemot(raw_user_input, token)
             if not text:
-                return yemot_read_record("לא הצלחנו לפענח את ההקלטה, אנא אמרו שוב בקול ברור את שמכם המלא ולאחר מכן הקישו סולמית", "upd_name_rec", "", skip_menu=True)
+                return prompt_record_name(session, "UPD_NAME_REC", "upd_name_rec", retry=True)
             session["reg_data"]["temp_upd_name"] = text
             session["step"] = "UPD_NAME_CONFIRM"
             return yemot_read(f"השם שנקלט הוא {clean_tts(text)}. לאישור הקישו 1, להקלטה מחדש הקישו 2, לחזרה הקישו כוכבית", "upd_name_confirm", opts_menu())
@@ -1750,11 +1764,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if user_input == "1":
                 user = session["user"]
                 user["first_name"] = session["reg_data"].get("temp_upd_name", "")
-                sync_user_in_cache(user)
-                background_tasks.add_task(update_user_in_db, dict(user))
+                save_updated_user(user, background_tasks)
                 return show_update_field_step(session, "UPD_CITY_MENU", prefix_chain="t-השם עודכן בהצלחה")
-            session["step"] = "UPD_NAME_REC"
-            return yemot_read_record("אנא הקליטו את שמכם המלא ולסיום הקישו סולמית", "upd_name_rec", "", "004", skip_menu=True)
+            return prompt_record_name(session, "UPD_NAME_REC", "upd_name_rec")
 
         elif step == "UPD_CITY_MENU":
             if is_back:
@@ -1774,8 +1786,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 if 0 <= idx < len(cities):
                     user = session["user"]
                     user["city"] = cities[idx]["city_name"]
-                    sync_user_in_cache(user)
-                    background_tasks.add_task(update_user_in_db, dict(user))
+                    save_updated_user(user, background_tasks)
                     return show_update_field_step(session, "UPD_ADDR_MENU", prefix_chain="t-העיר עודכנה בהצלחה")
                 return show_cities_menu(session, "UPD_CITY_SELECT", "upd_city_select", prefix_chain=err_wrong_key)
             except ValueError:
@@ -1785,8 +1796,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if is_back:
                 return show_update_field_step(session, "UPD_CITY_MENU")
             if user_input == "1":
-                session["step"] = "UPD_ADDR_REC"
-                return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "upd_addr_rec", "", "006", skip_menu=True)
+                return prompt_record_address(session, "UPD_ADDR_REC", "upd_addr_rec")
             elif user_input == "2":
                 return show_update_field_step(session, "UPD_PHONE_MENU")
             return show_update_field_step(session, "UPD_ADDR_MENU", prefix_chain=err_wrong_key)
@@ -1794,7 +1804,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
         elif step == "UPD_ADDR_REC":
             text = transcribe_audio_file_from_yemot(raw_user_input, token)
             if not text:
-                return yemot_read_record("לא הצלחנו לפענח את ההקלטה, אנא אמרו שוב בקול ברור את הרחוב ומספר הבית ללא שם העיר ולאחר מכן הקישו סולמית", "upd_addr_rec", "", skip_menu=True)
+                return prompt_record_address(session, "UPD_ADDR_REC", "upd_addr_rec", retry=True)
             session["reg_data"]["temp_upd_addr"] = text
             session["step"] = "UPD_ADDR_CONFIRM"
             return yemot_read(f"הכתובת שנקלטה היא {clean_tts(text)}. לאישור הקישו 1, להקלטה מחדש הקישו 2, לחזרה הקישו כוכבית", "upd_addr_confirm", opts_menu())
@@ -1805,11 +1815,9 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if user_input == "1":
                 user = session["user"]
                 user["address"] = session["reg_data"].get("temp_upd_addr", "")
-                sync_user_in_cache(user)
-                background_tasks.add_task(update_user_in_db, dict(user))
+                save_updated_user(user, background_tasks)
                 return show_update_field_step(session, "UPD_PHONE_MENU", prefix_chain="t-הכתובת עודכנה בהצלחה")
-            session["step"] = "UPD_ADDR_REC"
-            return yemot_read_record("אנא הקליטו בקול ברור את הכתובת שלכם שם הרחוב ומספר הבניין ולסיום הקישו סולמית", "upd_addr_rec", "", "006", skip_menu=True)
+            return prompt_record_address(session, "UPD_ADDR_REC", "upd_addr_rec")
 
         elif step == "UPD_PHONE_MENU":
             if is_back:
@@ -1840,8 +1848,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 CACHE["users"].pop(old_phone, None)
                 if user.get("source") != "website":
                     sb_patch("ivr_users", {"phone": f"eq.{old_phone}"}, {"phone": new_phone, "updated_at": datetime.utcnow().isoformat()})
-            sync_user_in_cache(user)
-            background_tasks.add_task(update_user_in_db, dict(user))
+            save_updated_user(user, background_tasks)
             return show_update_field_step(session, "UPD_COMMUNITY_MENU", prefix_chain="t-הטלפון עודכן בהצלחה")
 
         elif step == "UPD_COMMUNITY_MENU":
@@ -1861,8 +1868,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return yemot_read("קוד הקהילה שהוקש אינו מוגדר או שאינו משויך לקהילה פעילה במערכת. אנא הקישו קוד תקין ולאחר מכן סולמית, או הקישו כוכבית וסולמית לדילוג וחזרה", "upd_comm_input", opts_digits_confirm(9, 1, 6, allow_star=True))
             user = session["user"]
             user["community_code"] = normalize_code(user_input)
-            sync_user_in_cache(user)
-            background_tasks.add_task(update_user_in_db, dict(user))
+            save_updated_user(user, background_tasks)
             return show_update_field_step(session, "UPD_PASS_MENU", prefix_chain="t-קוד הקהילה עודכן בהצלחה")
 
         elif step == "UPD_PASS_MENU":
@@ -1882,8 +1888,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 return yemot_read("סיסמא חייבת להיות בת 6 עד 10 ספרות, אנא הקישו שנית ולאחר מכן סולמית", "upd_pass_input", opts_digits_confirm(10, 1, 6, allow_star=True))
             user = session["user"]
             user["ivr_password"] = user_input
-            sync_user_in_cache(user)
-            background_tasks.add_task(update_user_in_db, dict(user))
+            save_updated_user(user, background_tasks)
             return show_update_field_step(session, "UPD_TZINTUK_MENU", prefix_chain="t-הסיסמא עודכנה בהצלחה")
 
         elif step == "UPD_TZINTUK_MENU":
@@ -1892,8 +1897,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if user_input == "1":
                 user = session["user"]
                 user["personal_tzintuk"] = True
-                sync_user_in_cache(user)
-                background_tasks.add_task(update_user_in_db, dict(user))
+                save_updated_user(user, background_tasks)
                 return redirect_to_tzintuk_c(session, call_id, phone, "UPD", request)
             elif user_input == "2":
                 return show_personal_area_menu(session, prefix_chain="t-עדכון הפרטים הסתיים")
@@ -1916,15 +1920,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
             if not norm_inp or not norm_inp.isdigit() or len(norm_inp) < 9 or len(norm_inp) > 10:
                 return yemot_read("להשארת הודעה לגבאי אנא הקישו את מספר הטלפון שלכם לצורך הזיהוי שלכם", "gabai_auth_phone", opts_digits_confirm(10, 1, 6, allow_star=True), prefix_chain=err_wrong_key)
             found_user = find_any_user_by_phone(norm_inp)
-            if found_user:
-                session["user"] = found_user
-                if is_user_personal_tzintuk(found_user):
-                    session["step"] = "GABAI_RECORD_MSG"
-                    return yemot_read_record("לאחר הצליל אנא השאירו את ההודעה להנהלה בקול ברור.", "gabai_msg", "/5", skip_menu=False)
-                session["step"] = "GABAI_TZINTUK_PROMPT"
-                return yemot_read("שימו לב, אינכם רשומים באזור האישי לקבלת צינתוק בעת קבלת תשובה. לרישום לקבלת צינתוק הקישו 1, להמשך השארת ההודעה להנהלה הקישו 2, לחזרה הקישו כוכבית", "gabai_tzintuk_choice", opts_menu())
-            session["step"] = "GABAI_TZINTUK_PROMPT"
-            return yemot_read("אינכם מזוהים כרשומים לקבלת צינתוק. לרישום לצינתוק הקישו 1, להשארת הודעה לגבאי הקישו 2", "gabai_tzintuk_choice", opts_menu())
+            return prompt_gabai_flow(session, found_user, norm_inp)
 
         elif step == "GABAI_TZINTUK_PROMPT":
             if is_back:
@@ -1933,8 +1929,7 @@ async def handle_ivr_request(request: Request, background_tasks: BackgroundTasks
                 user = session.get("user")
                 if user:
                     user["personal_tzintuk"] = True
-                    sync_user_in_cache(user)
-                    background_tasks.add_task(update_user_in_db, dict(user))
+                    save_updated_user(user, background_tasks)
                 return redirect_to_tzintuk_c(session, call_id, phone, "GABAI", request)
             elif user_input == "2":
                 session["step"] = "GABAI_RECORD_MSG"
